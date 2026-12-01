@@ -5,10 +5,17 @@
 # Updates opencode.json with available models from OpenAI-compatible API backends
 #
 # Merge behavior (user customizations are preserved):
-#   - Models still present on the server keep their existing config entry as-is
-#     (custom limits, reasoningEffort, etc. are not overwritten)
+#   - Model entries already in opencode.json under the exact server model id
+#     are kept as-is (custom limits, reasoningEffort, etc. are not overwritten)
 #   - Models new to the server are added with the default MODEL_CONFIG
 #   - Models no longer returned by the server are removed from the config
+#
+# Model ids are used exactly as returned by each server's /v1/models endpoint:
+# the returned id is what must be sent back as the "model" field in chat
+# requests. For gateways/aggregators the id includes a route prefix (e.g.
+# "deepseek/deepseek-flash"), so prefixes are never stripped. In default mode,
+# ids sharing the same base name (everything after the first "/") are
+# deduplicated per provider, keeping the first full id seen.
 # =============================================================================
 
 # -----------------------------------------------------------------------------
@@ -18,13 +25,12 @@
 CONFIG_FILE="$HOME/.config/opencode/opencode.json"
 AUTH_FILE="$HOME/.local/share/opencode/auth.json"
 
-TEMP_FILE="/tmp/opencode_updated_$$.json"
 BACKUP_FILE="/tmp/opencode_backup_$(date +%Y%m%d_%H%M%S).json"
 
 MODEL_CONFIG='{"tools":true,"skill":true,"task":true,"lsp":true,"codesearch":true,"websearch":true,"webfetch":true,"limit":{"context":262144,"output":128000}}'
 
 # Mode flags (populated by parse_args)
-DIRECT_MODE=false
+RAW_NO_DEDUP=false
 DRY_RUN=false
 
 USAGE="Usage: $(basename "$0") [--direct] [--dry-run] [--help]
@@ -32,19 +38,21 @@ USAGE="Usage: $(basename "$0") [--direct] [--dry-run] [--help]
 Updates opencode.json with models fetched from each provider's baseURL.
 
 Modes:
-  (default)  Strip the provider prefix from each model id (everything before
-             and including the first '/', e.g. gateway/Model -> Model) and
-             deduplicate model names per provider (within each provider's own
-             model list). Use this when each provider is an independent backend
-             that may return prefixed model ids.
-   --direct   Previous behavior: fetch raw model ids as returned by the server,
-              no stripping, no deduplication.
+  (default)  Use model ids exactly as returned by the server's /v1/models
+             endpoint, deduplicating ids that share the same base name
+             (everything after the first '/') per provider and keeping the
+             first full id. This is required for gateways that serve prefixed
+             ids such as 'deepseek/deepseek-flash': the full id is what must
+             be sent as the model field in chat requests, so it is never
+             stripped.
+  --direct   Use raw server ids verbatim, with no deduplication.
 
 Behavior:
-   Model entries that already exist in opencode.json are kept as-is, so user
-   customizations (reasoningEffort, context/output limits, etc.) are never
-   overwritten. Only models new to the provider get the default config, and
-   models that no longer exist on the provider are removed.
+   Model entries that already exist in opencode.json under the exact server id
+   are kept as-is, so user customizations (reasoningEffort, context/output
+   limits, etc.) are never overwritten. Only models new to the provider get
+   the default config, and models that no longer exist on the provider are
+   removed.
 
 Options:
   --dry-run  Compute and print what would change, but do not write to the
@@ -88,7 +96,7 @@ parse_args() {
     while [ $# -gt 0 ]; do
         case "$1" in
             --direct)
-                DIRECT_MODE=true
+                RAW_NO_DEDUP=true
                 shift
                 ;;
             --dry-run)
@@ -178,8 +186,8 @@ get_existing_models() {
     jq -r ".provider.\"$provider\".models | keys[] // \"\" " "$config_file" 2>/dev/null || true
 }
 
-# Remove the provider prefix from a model id by stripping everything before
-# and including the first '/'. Models without a '/' are returned unchanged.
+# Return the base name of a model id: everything after the first '/', or the
+# id unchanged when it contains no '/'.
 strip_prefix() {
     local model="$1"
 
@@ -191,23 +199,6 @@ strip_prefix() {
             echo "$model"
             ;;
     esac
-}
-
-# Normalize a newline-separated list of model ids by stripping the prefix from
-# each entry. Used so the diff against existing config entries is fair even if
-# the config still contains prefixed names from a previous (pre-migration) run.
-normalize_model_list() {
-    local models="$1"
-    local out=""
-    local base
-
-    while IFS= read -r model; do
-        [ -z "$model" ] && continue
-        base=$(strip_prefix "$model")
-        out="${out:+$out$'\n'}$base"
-    done <<< "$models"
-
-    echo "$out"
 }
 
 # Fetch models from an OpenAI-compatible API endpoint
@@ -258,25 +249,17 @@ get_existing_models_json() {
 #   - models still present on the server keep their existing entry as-is
 #   - models new to the server are added with the default model config
 #   - models no longer returned by the server are removed
-# When strip is "true" (default mode), a provider prefix ("prefix/Name") on
-# existing keys is stripped so such entries migrate to the bare name while
-# keeping their customizations.
 merge_models_json() {
     local existing_json="$1"
     local models="$2"
     local model_config="$3"
-    local strip="$4"
 
     local allowed_json
     allowed_json=$(printf '%s\n' "$models" | jq -R 'select(length > 0)' | jq -s .)
 
-    jq -c --argjson allowed "$allowed_json" --argjson default "$model_config" --argjson strip "$strip" '
+    jq -c --argjson allowed "$allowed_json" --argjson default "$model_config" '
         (if type == "object" then . else {} end) as $base
-        | (if $strip
-           then $base | with_entries({key: (.key | if contains("/") then .[index("/") + 1:] else . end), value: .value})
-           else $base
-           end) as $normalized
-        | ($normalized | with_entries(select(.key as $k | ($allowed | index($k)) != null))) as $kept
+        | ($base | with_entries(select(.key as $k | ($allowed | index($k)) != null))) as $kept
         | reduce $allowed[] as $m ($kept; if has($m) then . else . + {($m): $default} end)
     ' <<< "$existing_json"
 }
@@ -302,7 +285,7 @@ parse_args "$@"
 
 set -e
 
-# Temp file holding the globally-seen set of base model names (default mode
+# Temp file holding the set of base model names seen so far (default mode
 # only). Uses a file rather than an associative array to stay bash-3.2
 # compatible (macOS ships bash 3.2 as /bin/bash).
 SEEN_FILE=$(mktemp)
@@ -310,10 +293,10 @@ trap 'rm -f "$SEEN_FILE"' EXIT
 
 echo "=========================================="
 echo "OpenCode Model Updater"
-if [ "$DIRECT_MODE" = true ]; then
-    echo "Mode: direct (raw model ids, no strip / no dedup)"
+if [ "$RAW_NO_DEDUP" = true ]; then
+    echo "Mode: direct (raw model ids, no dedup)"
 else
-    echo "Mode: default (strip prefix, per-provider dedup)"
+    echo "Mode: default (raw model ids, dedup by base name)"
 fi
 if [ "$DRY_RUN" = true ]; then
     echo "Dry-run: ON (no files will be written)"
@@ -391,12 +374,13 @@ while IFS= read -r provider; do
 
     # Process fetched models according to the active mode.
     PROCESSED_MODELS=""
-    if [ "$DIRECT_MODE" = true ]; then
-        # Direct mode: use raw ids verbatim (previous behavior).
+    if [ "$RAW_NO_DEDUP" = true ]; then
+        # Direct mode: use raw ids verbatim.
         PROCESSED_MODELS="$RAW_MODELS"
     else
-        # Default mode: strip prefix and deduplicate per provider (each
-        # provider is an independent backend, so no cross-provider dedup).
+        # Default mode: deduplicate ids sharing the same base name (per
+        # provider), keeping the first full id seen. The prefix is part of the
+        # id on gateways and selects the route, so it must be preserved.
         # Reset the seen-file so dedup is scoped to this provider only.
         : > "$SEEN_FILE"
         DEDUPED=""
@@ -410,7 +394,7 @@ while IFS= read -r provider; do
             fi
 
             printf '%s\n' "$base" >> "$SEEN_FILE"
-            DEDUPED="${DEDUPED:+$DEDUPED$'\n'}$base"
+            DEDUPED="${DEDUPED:+$DEDUPED$'\n'}$model"
         done <<< "$RAW_MODELS"
         PROCESSED_MODELS="$DEDUPED"
     fi
@@ -422,12 +406,6 @@ while IFS= read -r provider; do
 
     # Get existing models before update for comparison (read from original config)
     EXISTING_MODELS=$(get_existing_models "$CONFIG_FILE" "$provider")
-
-    # In default mode, normalize existing entries too so the diff is fair even
-    # if the config still holds prefixed names from a previous run.
-    if [ "$DIRECT_MODE" = false ]; then
-        EXISTING_MODELS=$(normalize_model_list "$EXISTING_MODELS")
-    fi
 
     # Calculate added and removed models
     NEW_COUNT=0
@@ -473,11 +451,7 @@ while IFS= read -r provider; do
     # customizations survive), new models get the default config, and models
     # deleted on the provider side are dropped.
     EXISTING_MODELS_JSON=$(get_existing_models_json "$CONFIG_FILE" "$provider")
-    if [ "$DIRECT_MODE" = true ]; then
-        MODELS_JSON=$(merge_models_json "$EXISTING_MODELS_JSON" "$PROCESSED_MODELS" "$MODEL_CONFIG" false)
-    else
-        MODELS_JSON=$(merge_models_json "$EXISTING_MODELS_JSON" "$PROCESSED_MODELS" "$MODEL_CONFIG" true)
-    fi
+    MODELS_JSON=$(merge_models_json "$EXISTING_MODELS_JSON" "$PROCESSED_MODELS" "$MODEL_CONFIG")
 
     # Dry-run: report only, do not touch the config.
     if [ "$DRY_RUN" = true ]; then

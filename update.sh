@@ -12,10 +12,13 @@
 #
 # Model ids are used exactly as returned by each server's /v1/models endpoint:
 # the returned id is what must be sent back as the "model" field in chat
-# requests. For gateways/aggregators the id includes a route prefix (e.g.
-# "deepseek/deepseek-flash"), so prefixes are never stripped. In default mode,
-# ids sharing the same base name (everything after the first "/") are
-# deduplicated per provider, keeping the first full id seen.
+# requests. In default mode, ids sharing the same base name (everything after
+# the first "/") are deduplicated per provider, keeping the first full id seen.
+#
+# For LOAD BALANCERS use --balanced: a route-prefixed id (e.g.
+# "node-a/qwen4-35b-a3b") pins a single backend, defeating the balancer, so
+# the prefix is stripped and the bare name ("qwen4-35b-a3b") is kept. The
+# balancer then routes each request to any healthy node.
 # =============================================================================
 
 # -----------------------------------------------------------------------------
@@ -31,28 +34,36 @@ MODEL_CONFIG='{"tools":true,"skill":true,"task":true,"lsp":true,"codesearch":tru
 
 # Mode flags (populated by parse_args)
 RAW_NO_DEDUP=false
+KEEP_PREFIX=false
+BALANCED=true
 DRY_RUN=false
 
-USAGE="Usage: $(basename "$0") [--direct] [--dry-run] [--help]
+USAGE="Usage: $(basename "$0") [--keep-prefix|--direct] [--dry-run] [--help]
 
 Updates opencode.json with models fetched from each provider's baseURL.
 
 Modes:
-  (default)  Use model ids exactly as returned by the server's /v1/models
-             endpoint, deduplicating ids that share the same base name
-             (everything after the first '/') per provider and keeping the
-             first full id. This is required for gateways that serve prefixed
-             ids such as 'deepseek/deepseek-flash': the full id is what must
-             be sent as the model field in chat requests, so it is never
-             stripped.
-  --direct   Use raw server ids verbatim, with no deduplication.
+  (default)  LOAD BALANCER mode (--balanced). Strip the route prefix from each
+             id (node-a/qwen4-35b-a3b -> qwen4-35b-a3b) and deduplicate by base
+             name, keeping one BARE model name per backend model. A prefixed id
+             pins a single backend ('requested_provider' in the routing info)
+             and defeats the balancer; the bare name lets the balancer pick any
+             healthy node (node-b, 192.0.2.50:8000). Stripping is a no-op for
+             ids without '/', so this is safe for all providers.
+  --balanced Alias for the default (explicit form).
+  --keep-prefix
+             Keep the raw ids exactly as returned, deduplicating by base name
+             (the full prefixed id is sent as the model). Use only for an
+             independent backend that genuinely requires prefixed ids.
+  --direct   Use raw server ids verbatim, with no deduplication (no stripping).
 
 Behavior:
-   Model entries that already exist in opencode.json under the exact server id
-   are kept as-is, so user customizations (reasoningEffort, context/output
-   limits, etc.) are never overwritten. Only models new to the provider get
-   the default config, and models that no longer exist on the provider are
-   removed.
+   Model entries that already exist in opencode.json are kept as-is, so user
+   customizations (reasoningEffort, context/output limits, etc.) are never
+   overwritten. Only models new to the provider get the default config, and
+   models that no longer exist on the provider are removed. In the default
+   (balanced) mode, a previously prefixed key migrates to its bare name while
+   keeping its customizations.
 
 Options:
   --dry-run  Compute and print what would change, but do not write to the
@@ -97,6 +108,20 @@ parse_args() {
         case "$1" in
             --direct)
                 RAW_NO_DEDUP=true
+                BALANCED=false
+                KEEP_PREFIX=false
+                shift
+                ;;
+            --balanced)
+                RAW_NO_DEDUP=false
+                BALANCED=true
+                KEEP_PREFIX=false
+                shift
+                ;;
+            --keep-prefix)
+                RAW_NO_DEDUP=false
+                BALANCED=false
+                KEEP_PREFIX=true
                 shift
                 ;;
             --dry-run)
@@ -249,18 +274,32 @@ get_existing_models_json() {
 #   - models still present on the server keep their existing entry as-is
 #   - models new to the server are added with the default model config
 #   - models no longer returned by the server are removed
+# When strip is "true" (balanced mode), a route prefix ("prefix/Name") on an
+# existing key is stripped so a previously pinned entry migrates to its bare
+# name while keeping its customizations.
 merge_models_json() {
     local existing_json="$1"
     local models="$2"
     local model_config="$3"
+    local strip="$4"
 
     local allowed_json
     allowed_json=$(printf '%s\n' "$models" | jq -R 'select(length > 0)' | jq -s .)
 
-    jq -c --argjson allowed "$allowed_json" --argjson default "$model_config" '
-        (if type == "object" then . else {} end) as $base
-        | ($base | with_entries(select(.key as $k | ($allowed | index($k)) != null))) as $kept
-        | reduce $allowed[] as $m ($kept; if has($m) then . else . + {($m): $default} end)
+    jq -c --argjson allowed "$allowed_json" --argjson default "$model_config" --argjson strip "$strip" '
+        # When stripping, also normalize the allowed (target) ids so a prefixed
+        # target matches the bare key it migrates to.
+        (if $strip
+         then [$allowed[] | if contains("/") then .[index("/") + 1:] else . end]
+         else $allowed
+         end) as $allowed_eff
+        | (if type == "object" then . else {} end) as $base
+        | (if $strip
+           then $base | with_entries({key: (.key | if contains("/") then .[index("/") + 1:] else . end), value: .value})
+           else $base
+           end) as $normalized
+        | ($normalized | with_entries(select(.key as $k | ($allowed_eff | index($k)) != null))) as $kept
+        | reduce $allowed_eff[] as $m ($kept; if has($m) then . else . + {($m): $default} end)
     ' <<< "$existing_json"
 }
 
@@ -295,6 +334,10 @@ echo "=========================================="
 echo "OpenCode Model Updater"
 if [ "$RAW_NO_DEDUP" = true ]; then
     echo "Mode: direct (raw model ids, no dedup)"
+elif [ "$BALANCED" = true ]; then
+    echo "Mode: balanced (strip route prefix, dedup by base name)"
+elif [ "$KEEP_PREFIX" = true ]; then
+    echo "Mode: keep-prefix (raw prefixed ids, dedup by base name)"
 else
     echo "Mode: default (raw model ids, dedup by base name)"
 fi
@@ -377,6 +420,26 @@ while IFS= read -r provider; do
     if [ "$RAW_NO_DEDUP" = true ]; then
         # Direct mode: use raw ids verbatim.
         PROCESSED_MODELS="$RAW_MODELS"
+    elif [ "$BALANCED" = true ]; then
+        # Balanced mode (load balancer): strip the route prefix and
+        # deduplicate by base name, keeping the first one. A prefixed id pins a
+        # single backend; the bare name lets the balancer route freely.
+        # Reset the seen-file so dedup is scoped to this provider only.
+        : > "$SEEN_FILE"
+        DEDUPED=""
+        while IFS= read -r model; do
+            [ -z "$model" ] && continue
+            base=$(strip_prefix "$model")
+
+            # Skip duplicates within this provider's own model list.
+            if grep -qxF "$base" "$SEEN_FILE" 2>/dev/null; then
+                continue
+            fi
+
+            printf '%s\n' "$base" >> "$SEEN_FILE"
+            DEDUPED="${DEDUPED:+$DEDUPED$'\n'}$base"
+        done <<< "$RAW_MODELS"
+        PROCESSED_MODELS="$DEDUPED"
     else
         # Default mode: deduplicate ids sharing the same base name (per
         # provider), keeping the first full id seen. The prefix is part of the
@@ -451,7 +514,11 @@ while IFS= read -r provider; do
     # customizations survive), new models get the default config, and models
     # deleted on the provider side are dropped.
     EXISTING_MODELS_JSON=$(get_existing_models_json "$CONFIG_FILE" "$provider")
-    MODELS_JSON=$(merge_models_json "$EXISTING_MODELS_JSON" "$PROCESSED_MODELS" "$MODEL_CONFIG")
+    if [ "$BALANCED" = true ]; then
+        MODELS_JSON=$(merge_models_json "$EXISTING_MODELS_JSON" "$PROCESSED_MODELS" "$MODEL_CONFIG" true)
+    else
+        MODELS_JSON=$(merge_models_json "$EXISTING_MODELS_JSON" "$PROCESSED_MODELS" "$MODEL_CONFIG" false)
+    fi
 
     # Dry-run: report only, do not touch the config.
     if [ "$DRY_RUN" = true ]; then

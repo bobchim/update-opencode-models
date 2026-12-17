@@ -107,10 +107,11 @@ cp /tmp/opencode_backup_<timestamp>.json ~/.config/opencode/opencode.json
 ## Tests
 
 ```bash
-./test_update.sh
+tests/test_update.sh
 ```
 
-A pure unit suite with no network access: it sources the script's functions
-and runs them against throwaway config fixtures, so it never touches your real
-config or backends. It covers shape detection, shape-dependent reads and
-writes, API-key lookup order, and model-id processing.
+The tests run `update.sh` against a throwaway home directory and a local fake
+`/v1/models` server, so they never touch your real config or backends. They
+cover the native V2 shape: provider and endpoint lookup, the merge rules,
+`--dry-run`, skipped providers and `--direct`. They need `python3` and are
+skipped when it is not installed. The legacy V1 shape has no tests yet.

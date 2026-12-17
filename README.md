@@ -78,4 +78,7 @@ cp /tmp/opencode_backup_<timestamp>.json ~/.config/opencode/opencode.json
 - Providers and `baseURL`s come from `opencode.json`; API keys come from
   `~/.local/share/opencode/auth.json`.
 - A provider is skipped with a warning if it has no `baseURL`, no API key, or is
-  unreachable.
+  unreachable. The warning includes the reason (timeout, HTTP status, etc.).
+- `FETCH_TIMEOUT` (top of the script, default 30s) is how long to wait for a
+  provider's `/v1/models` response. Raise it if a slow backend reports
+  `timed out`.

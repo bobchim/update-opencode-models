@@ -4,9 +4,13 @@
 # OpenCode Model Updater
 # Updates opencode.json with available models from OpenAI-compatible API backends
 #
-# Speaks the native OpenCode V2 config shape: providers live under the top-level
-# "providers" key, each endpoint is providers.<id>.settings.baseURL, and model
-# entries use "capabilities" and "limit".
+# opencode.json comes in two shapes and OpenCode V2 accepts both. The script
+# detects which one is in use and reads/writes that shape; it never converts
+# the config from one shape to the other.
+#   v2 (native):  top-level "providers", endpoint providers.<id>.settings.baseURL,
+#                 model entries use "capabilities" and "limit"
+#   v1 (legacy):  top-level "provider",  endpoint provider.<id>.options.baseURL,
+#                 model entries use flat per-tool booleans and "limit"
 #
 # Merge behavior (user customizations are preserved):
 #   - Models still present on the server keep their existing config entry as-is
@@ -29,10 +33,26 @@ BACKUP_FILE="/tmp/opencode_backup_$(date +%Y%m%d_%H%M%S).json"
 # take ~10s to answer, so this must be comfortably above that.
 FETCH_TIMEOUT=30
 
-# Default config for models new to a provider, in the native V2 model shape.
-# V2 has no per-model switches for individual tools (skill, task, webfetch,
-# ...): capabilities.tools is the only tool-related model field.
-MODEL_CONFIG='{"capabilities":{"tools":true},"limit":{"context":262144,"output":128000}}'
+# Context/output limits for models new to a provider, shared by both shapes so
+# they are tuned in one place.
+MODEL_LIMITS='{"context":262144,"output":128000}'
+
+# Default config for models new to a provider, V2 shape. V2 has no per-model
+# switches for individual tools (skill, task, webfetch, ...): capabilities.tools
+# is the only tool-related model field.
+MODEL_CONFIG_V2='{"capabilities":{"tools":true},"limit":'"$MODEL_LIMITS"'}'
+
+# Default config for models new to a provider, V1 shape. Uses the flat
+# per-tool booleans so new entries look like the ones already in a V1 config.
+MODEL_CONFIG_V1='{"tools":true,"skill":true,"task":true,"lsp":true,"codesearch":true,"websearch":true,"webfetch":true,"limit":'"$MODEL_LIMITS"'}'
+
+# Default config for the active shape; set by the main script once the config
+# shape has been detected.
+MODEL_CONFIG=""
+
+# Which shape opencode.json uses: "v1" or "v2". Set by the main script via
+# detect_config_shape; read by providers_root / baseurl_path / select_model_config.
+CONFIG_SHAPE=""
 
 # Mode flags (populated by parse_args)
 DIRECT_MODE=false
@@ -119,7 +139,67 @@ parse_args() {
     done
 }
 
-# Get list of providers from opencode.json
+# Detect which provider shape opencode.json uses.
+# Prints "v2" when the top-level "providers" map has entries, "v1" when the
+# (deprecated but accepted) top-level "provider" map has entries, else "".
+# V2 wins when both are present, since it is the native key.
+detect_config_shape() {
+    local config_file="$1"
+
+    if [ ! -f "$config_file" ]; then
+        echo ""
+        return
+    fi
+
+    local v2_count=0 v1_count=0
+    v2_count=$(jq -r '(.providers // {}) | length' "$config_file" 2>/dev/null) || v2_count=0
+    v1_count=$(jq -r '(.provider // {}) | length' "$config_file" 2>/dev/null) || v1_count=0
+
+    if [ "$v2_count" -gt 0 ] 2>/dev/null; then
+        echo "v2"
+    elif [ "$v1_count" -gt 0 ] 2>/dev/null; then
+        echo "v1"
+    else
+        echo ""
+    fi
+}
+
+# jq path of the providers map for the active shape, e.g. ".providers".
+providers_root() {
+    case "$CONFIG_SHAPE" in
+        v1) echo ".provider" ;;
+        *)  echo ".providers" ;;
+    esac
+}
+
+# jq path, relative to a provider object, of the endpoint URL for the active
+# shape: "options.baseURL" (V1) or "settings.baseURL" (V2).
+baseurl_path() {
+    case "$CONFIG_SHAPE" in
+        v1) echo "options.baseURL" ;;
+        *)  echo "settings.baseURL" ;;
+    esac
+}
+
+# Default model config matching the active shape.
+select_model_config() {
+    case "$CONFIG_SHAPE" in
+        v1) echo "$MODEL_CONFIG_V1" ;;
+        *)  echo "$MODEL_CONFIG_V2" ;;
+    esac
+}
+
+# One-line description of the active shape, for logs.
+describe_config_shape() {
+    case "$CONFIG_SHAPE" in
+        v1) echo "v1 (provider.<id>.options.baseURL)" ;;
+        v2) echo "v2 (providers.<id>.settings.baseURL)" ;;
+        *)  echo "unknown" ;;
+    esac
+}
+
+# Get list of providers from opencode.json, from whichever map the active
+# shape uses.
 get_providers_from_config() {
     local config_file="$1"
 
@@ -128,30 +208,36 @@ get_providers_from_config() {
         return
     fi
 
+    local root
+    root=$(providers_root)
+
     # Check if provider key exists and is not empty
     local providers
-    providers=$(jq -r '.providers // {} | keys[]' "$config_file" 2>/dev/null) || true
+    providers=$(jq -r "$root"' // {} | keys[]' "$config_file" 2>/dev/null) || true
 
     echo "$providers"
 }
 
-# Get API key for a provider from auth.json
+# Get API key for a provider: first from auth.json, then, for the V1 shape,
+# from the provider's inline options.apiKey in opencode.json.
 get_api_key() {
     local provider="$1"
     local auth_file="$2"
+    local config_file="${3:-}"
+    local key=""
 
-    if [ ! -f "$auth_file" ]; then
-        echo ""
-        return
+    if [ -f "$auth_file" ]; then
+        # Try to get key for this provider (may be nested under "type"/"key" or at root)
+        key=$(jq -r ".$provider.key // \"\" " "$auth_file" 2>/dev/null) || true
+
+        if [ -z "$key" ]; then
+            # Try direct lookup at root level (some keys are stored as .<name>)
+            key=$(jq -r "if has(\"$provider\") then .\"$provider\".key // \"\" else \"\" end" "$auth_file" 2>/dev/null) || true
+        fi
     fi
 
-    # Try to get key for this provider (may be nested under "type"/"key" or at root)
-    local key
-    key=$(jq -r ".$provider.key // \"\" " "$auth_file" 2>/dev/null) || true
-
-    if [ -z "$key" ]; then
-        # Try direct lookup at root level (some keys are stored as .<name>)
-        key=$(jq -r "if has(\"$provider\") then .\"$provider\".key // \"\" else \"\" end" "$auth_file" 2>/dev/null) || true
+    if [ -z "$key" ] && [ "$CONFIG_SHAPE" = "v1" ] && [ -f "$config_file" ]; then
+        key=$(jq -r ".provider.\"$provider\".options.apiKey // \"\" " "$config_file" 2>/dev/null) || true
     fi
 
     echo "$key"
@@ -173,20 +259,25 @@ extract_host_port() {
     echo "$host_port"
 }
 
-# Get baseURL for a provider from opencode.json
+# Get baseURL for a provider from opencode.json, from the key the active shape uses
 get_baseurl() {
     local config_file="$1"
     local provider="$2"
+    local root baseurl
+    root=$(providers_root)
+    baseurl=$(baseurl_path)
 
-    jq -r ".providers.\"$provider\".settings.baseURL // \"\" " "$config_file" 2>/dev/null || echo ""
+    jq -r "$root.\"$provider\".$baseurl // \"\" " "$config_file" 2>/dev/null || echo ""
 }
 
 # Get existing models for a provider from config
 get_existing_models() {
     local config_file="$1"
     local provider="$2"
+    local root
+    root=$(providers_root)
 
-    jq -r ".providers.\"$provider\".models | keys[] // \"\" " "$config_file" 2>/dev/null || true
+    jq -r "$root.\"$provider\".models | keys[] // \"\" " "$config_file" 2>/dev/null || true
 }
 
 # Remove the provider prefix from a model id by stripping everything before
@@ -267,9 +358,11 @@ fetch_models_from_server() {
 get_existing_models_json() {
     local config_file="$1"
     local provider="$2"
+    local root
+    root=$(providers_root)
 
     local result
-    result=$(jq -c ".providers.\"$provider\".models // {}" "$config_file" 2>/dev/null) || true
+    result=$(jq -c "$root.\"$provider\".models // {}" "$config_file" 2>/dev/null) || true
 
     if [ -z "$result" ]; then
         echo "{}"
@@ -283,9 +376,10 @@ get_existing_models_json() {
 #   - models still present on the server keep their existing entry as-is
 #   - models new to the server are added with the default model config
 #   - models no longer returned by the server are removed
-# When strip is "true" (default mode), a provider prefix ("prefix/Name") on
-# existing keys is stripped so such entries migrate to the bare name while
-# keeping their customizations.
+# When strip is "true" (default mode), a provider prefix ("prefix/Name") is
+# stripped from BOTH the fetched ids and the existing config keys, and the
+# fetched list is deduplicated (first occurrence wins, order preserved), so
+# such entries migrate to the bare name while keeping their customizations.
 merge_models_json() {
     local existing_json="$1"
     local models="$2"
@@ -296,25 +390,33 @@ merge_models_json() {
     allowed_json=$(printf '%s\n' "$models" | jq -R 'select(length > 0)' | jq -s .)
 
     jq -c --argjson allowed "$allowed_json" --argjson default "$model_config" --argjson strip "$strip" '
+        def strip1: if contains("/") then .[index("/") + 1:] else . end;
         (if type == "object" then . else {} end) as $base
         | (if $strip
-           then $base | with_entries({key: (.key | if contains("/") then .[index("/") + 1:] else . end), value: .value})
+           then $allowed | map(strip1) | reduce .[] as $m ([]; if index($m) then . else . + [$m] end)
+           else $allowed
+           end) as $names
+        | (if $strip
+           then $base | with_entries({key: (.key | strip1), value: .value})
            else $base
            end) as $normalized
-        | ($normalized | with_entries(select(.key as $k | ($allowed | index($k)) != null))) as $kept
-        | reduce $allowed[] as $m ($kept; if has($m) then . else . + {($m): $default} end)
+        | ($normalized | with_entries(select(.key as $k | ($names | index($k)) != null))) as $kept
+        | reduce $names[] as $m ($kept; if has($m) then . else . + {($m): $default} end)
     ' <<< "$existing_json"
 }
 
-# Update a specific provider in the config file
+# Update a specific provider in the config file, in whichever map the active
+# shape uses
 update_provider_models() {
     local config_file="$1"
     local temp_file="$2"
     local provider="$3"
     local models_json="$4"
+    local root
+    root=$(providers_root)
 
     jq --arg p "$provider" --argjson m "$models_json" \
-       '.providers[$p] = (.providers[$p] | .models = $m)' \
+       "$root"'.[$p] = ('"$root"'[$p] | .models = $m)' \
        "$config_file" > "$temp_file"
 }
 
@@ -357,17 +459,25 @@ if [ ! -f "$CONFIG_FILE" ]; then
     exit 1
 fi
 
-log_info "Reading providers from config..."
+# Step 2: Detect the config shape, then list providers from it
+# opencode.json is either V2 shape ("providers"/"settings") or V1 shape
+# ("provider"/"options"); every jq path below depends on this, so it is the
+# gate for "no providers" as well.
+log_info "Detecting config shape..."
+CONFIG_SHAPE=$(detect_config_shape "$CONFIG_FILE")
 
-# Step 2: Get list of providers to update (only from opencode.json)
-PROVIDERS=$(get_providers_from_config "$CONFIG_FILE")
-
-if [ -z "$PROVIDERS" ]; then
-    echo "[ERROR] No providers found in config file"
+if [ -z "$CONFIG_SHAPE" ]; then
+    echo "[ERROR] No providers found in config file (no entries under top-level \"providers\" or \"provider\")"
     exit 1
 fi
 
-PROVIDER_COUNT=$(echo "$PROVIDERS" | wc -l)
+log_ok "Config shape: $(describe_config_shape)"
+MODEL_CONFIG=$(select_model_config)
+
+log_info "Reading providers from config..."
+PROVIDERS=$(get_providers_from_config "$CONFIG_FILE")
+
+PROVIDER_COUNT=$(echo "$PROVIDERS" | wc -l | tr -d ' ')
 log_info "Found $PROVIDER_COUNT provider(s) in config: $(echo "$PROVIDERS" | tr '\n' ', ' | sed 's/,$//')"
 
 # Step 3: Create backup (skip in dry-run)
@@ -398,8 +508,8 @@ while IFS= read -r provider; do
     # Extract host:port from URL
     HOST_PORT=$(extract_host_port "$BASE_URL")
 
-    # Get API key from auth file
-    API_KEY=$(get_api_key "$provider" "$AUTH_FILE")
+    # Get API key (auth.json first; V1 shape falls back to inline options.apiKey)
+    API_KEY=$(get_api_key "$provider" "$AUTH_FILE" "$CONFIG_FILE")
 
     if [ -z "$API_KEY" ]; then
         log_warn "No API key for $provider - skipped"

@@ -5,6 +5,10 @@ provider's OpenAI-compatible `/v1/models` endpoint. Existing model entries are
 never overwritten, so your customizations survive re-runs. A backup is created
 before every write.
 
+It works with both config shapes OpenCode V2 accepts: the native V2 shape
+(`providers` / `settings.baseURL`) and the legacy V1 shape (`provider` /
+`options.baseURL`). The shape is detected automatically and never converted.
+
 ## Requirements
 
 - `bash`
@@ -44,23 +48,32 @@ Run `--dry-run` first to preview:
 
 ## Default model config
 
-New models are added with:
+New models are added with a default that matches the config shape in use. The
+context/output limits are shared and set once in `MODEL_LIMITS` near the top of
+the script.
+
+V2 shape (`providers`): `capabilities.tools` is the only tool-related model
+field.
 
 ```json
 {
   "capabilities": { "tools": true },
-  "limit": {
-    "context": 262144,
-    "output": 128000
-  }
+  "limit": { "context": 262144, "output": 128000 }
 }
 ```
 
-This is the native OpenCode V2 model shape. V2 has no per-model switches for
-individual tools such as `skill`, `task` or `webfetch`; the only tool-related
-model field is `capabilities.tools`.
+V1 shape (`provider`): flat per-tool booleans, matching the entries already
+present in a V1 config.
 
-Change the `MODEL_CONFIG` variable near the top of the script to customize this.
+```json
+{
+  "tools": true, "skill": true, "task": true, "lsp": true,
+  "codesearch": true, "websearch": true, "webfetch": true,
+  "limit": { "context": 262144, "output": 128000 }
+}
+```
+
+Change `MODEL_LIMITS`, `MODEL_CONFIG_V1` or `MODEL_CONFIG_V2` to customize these.
 
 ## Backup
 
@@ -73,12 +86,18 @@ cp /tmp/opencode_backup_<timestamp>.json ~/.config/opencode/opencode.json
 
 ## Notes
 
-- The script reads and writes the native OpenCode V2 config shape: providers
-  live under the top-level `providers` key and each endpoint is
-  `providers.<id>.settings.baseURL`. A config still written in the old V1 shape
-  (`provider`, `options.baseURL`) is not recognized.
-- Providers and `baseURL`s come from `opencode.json`; API keys come from
-  `~/.local/share/opencode/auth.json`.
+- The script accepts both config shapes. It detects which one `opencode.json`
+  uses and logs it (`Config shape: v1 …` or `v2 …`):
+
+  | Shape | Providers live under | Endpoint | API key |
+  |-------|----------------------|----------|---------|
+  | v2 (native) | `providers.<id>` | `settings.baseURL` | `auth.json` |
+  | v1 (legacy) | `provider.<id>` | `options.baseURL` | `auth.json`, then inline `options.apiKey` |
+
+  If both `providers` and `provider` are present, the V2 map is used. The
+  script never rewrites the config from one shape to the other.
+- API keys come from `~/.local/share/opencode/auth.json`; for the V1 shape the
+  provider's inline `options.apiKey` is used as a fallback.
 - A provider is skipped with a warning if it has no `baseURL`, no API key, or is
   unreachable. The warning includes the reason (timeout, HTTP status, etc.).
 - `FETCH_TIMEOUT` (top of the script, default 30s) is how long to wait for a
@@ -88,9 +107,10 @@ cp /tmp/opencode_backup_<timestamp>.json ~/.config/opencode/opencode.json
 ## Tests
 
 ```bash
-tests/test_update.sh
+./test_update.sh
 ```
 
-The tests run `update.sh` against a throwaway home directory and a local fake
-`/v1/models` server, so they never touch your real config or backends. They
-need `python3` and are skipped when it is not installed.
+A pure unit suite with no network access: it sources the script's functions
+and runs them against throwaway config fixtures, so it never touches your real
+config or backends. It covers shape detection, shape-dependent reads and
+writes, API-key lookup order, and model-id processing.

@@ -4,6 +4,10 @@
 # OpenCode Model Updater
 # Updates opencode.json with available models from OpenAI-compatible API backends
 #
+# Speaks the native OpenCode V2 config shape: providers live under the top-level
+# "providers" key, each endpoint is providers.<id>.settings.baseURL, and model
+# entries use "capabilities" and "limit".
+#
 # Merge behavior (user customizations are preserved):
 #   - Models still present on the server keep their existing config entry as-is
 #     (custom limits, reasoningEffort, etc. are not overwritten)
@@ -25,7 +29,10 @@ BACKUP_FILE="/tmp/opencode_backup_$(date +%Y%m%d_%H%M%S).json"
 # take ~10s to answer, so this must be comfortably above that.
 FETCH_TIMEOUT=30
 
-MODEL_CONFIG='{"tools":true,"skill":true,"task":true,"lsp":true,"codesearch":true,"websearch":true,"webfetch":true,"limit":{"context":262144,"output":128000}}'
+# Default config for models new to a provider, in the native V2 model shape.
+# V2 has no per-model switches for individual tools (skill, task, webfetch,
+# ...): capabilities.tools is the only tool-related model field.
+MODEL_CONFIG='{"capabilities":{"tools":true},"limit":{"context":262144,"output":128000}}'
 
 # Mode flags (populated by parse_args)
 DIRECT_MODE=false
@@ -123,7 +130,7 @@ get_providers_from_config() {
 
     # Check if provider key exists and is not empty
     local providers
-    providers=$(jq -r '.provider // {} | keys[]' "$config_file" 2>/dev/null) || true
+    providers=$(jq -r '.providers // {} | keys[]' "$config_file" 2>/dev/null) || true
 
     echo "$providers"
 }
@@ -171,7 +178,7 @@ get_baseurl() {
     local config_file="$1"
     local provider="$2"
 
-    jq -r ".provider.\"$provider\".options.baseURL // \"\" " "$config_file" 2>/dev/null || echo ""
+    jq -r ".providers.\"$provider\".settings.baseURL // \"\" " "$config_file" 2>/dev/null || echo ""
 }
 
 # Get existing models for a provider from config
@@ -179,7 +186,7 @@ get_existing_models() {
     local config_file="$1"
     local provider="$2"
 
-    jq -r ".provider.\"$provider\".models | keys[] // \"\" " "$config_file" 2>/dev/null || true
+    jq -r ".providers.\"$provider\".models | keys[] // \"\" " "$config_file" 2>/dev/null || true
 }
 
 # Remove the provider prefix from a model id by stripping everything before
@@ -262,7 +269,7 @@ get_existing_models_json() {
     local provider="$2"
 
     local result
-    result=$(jq -c ".provider.\"$provider\".models // {}" "$config_file" 2>/dev/null) || true
+    result=$(jq -c ".providers.\"$provider\".models // {}" "$config_file" 2>/dev/null) || true
 
     if [ -z "$result" ]; then
         echo "{}"
@@ -307,7 +314,7 @@ update_provider_models() {
     local models_json="$4"
 
     jq --arg p "$provider" --argjson m "$models_json" \
-       '.provider[$p] = (.provider[$p] | .models = $m)' \
+       '.providers[$p] = (.providers[$p] | .models = $m)' \
        "$config_file" > "$temp_file"
 }
 

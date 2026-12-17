@@ -1,0 +1,12 @@
+# Secrets and credentials: never commit these
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+auth.json
+
+# Python bytecode and macOS metadata
+__pycache__/
+*.pyc
+.DS_Store

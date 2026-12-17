@@ -96,6 +96,12 @@ cp /tmp/opencode_backup_<timestamp>.json ~/.config/opencode/opencode.json
 
   If both `providers` and `provider` are present, the V2 map is used. The
   script never rewrites the config from one shape to the other.
+- Each provider's `baseURL` is used exactly as configured: the model list is
+  read from `<baseURL>/models`, so `https` endpoints and path-prefixed proxies
+  (for example `https://gateway.example.com/team/v1`) work. A `baseURL` without
+  a scheme is treated as `http://`. Certificates are verified the way your
+  `curl` verifies them, so an internal CA has to be in the system trust store or
+  named in `~/.curlrc` (`cacert = /path/to/ca.pem`).
 - API keys come from `~/.local/share/opencode/auth.json`; for the V1 shape the
   provider's inline `options.apiKey` is used as a fallback.
 - A provider is skipped with a warning if it has no `baseURL`, no API key, or is
@@ -111,7 +117,9 @@ tests/test_update.sh
 ```
 
 The tests run `update.sh` against a throwaway home directory and a local fake
-`/v1/models` server, so they never touch your real config or backends. They
+model-list server, so they never touch your real config or backends. They
 cover the native V2 shape: provider and endpoint lookup, the merge rules,
-`--dry-run`, skipped providers and `--direct`. They need `python3` and are
-skipped when it is not installed. The legacy V1 shape has no tests yet.
+`--dry-run`, skipped providers, `--direct`, and the base URL's scheme and path
+(plain `http`, `https`, path prefixes). They need `python3`; the two HTTPS
+tests also need `openssl` and are skipped without it. The legacy V1 shape has
+no tests yet.

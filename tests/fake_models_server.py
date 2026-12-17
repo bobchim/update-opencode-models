@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Fake OpenAI-compatible backend for the update.sh tests.
 
-Serves exactly what update.sh asks a provider for:
+Serves only what update.sh asks a provider for:
 
-    GET /v1/models  ->  200 {"object": "list", "data": [{"id": "<model>"}, ...]}
+    GET <path>  ->  200 {"object": "list", "data": [{"id": "<model>"}, ...]}
 
-Any other path is a 404. With --token, a request whose Authorization header is
-not "Bearer <token>" gets a 401, the way a real backend answers a bad key.
+where <path> is /v1/models unless --path is given. Any other path is a 404.
+With --token, a request whose Authorization header is not "Bearer <token>"
+gets a 401, the way a real backend answers a bad key. With --tls-cert and
+--tls-key the server speaks HTTPS instead of HTTP.
 
 Usage:
-    fake_models_server.py --portfile FILE [--token TOKEN] [--] [MODEL_ID ...]
+    fake_models_server.py --portfile FILE [--token TOKEN] [--path PATH]...
+                          [--tls-cert FILE --tls-key FILE] [--] [MODEL_ID ...]
 
 The server listens on 127.0.0.1 on a free port and writes that port number to
 FILE once it is accepting connections.
@@ -19,6 +22,7 @@ import argparse
 import json
 import os
 import socketserver
+import ssl
 import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import List, Optional, Tuple
@@ -40,11 +44,11 @@ class ModelsServer(ThreadingHTTPServer):
         self.server_port = port
 
 
-def build_handler(model_ids: List[str], token: Optional[str]) -> type:
-    """Create a request handler that lists model_ids at GET /v1/models."""
+def build_handler(model_ids: List[str], token: Optional[str], paths: List[str]) -> type:
+    """Create a request handler that lists model_ids at each path in paths."""
 
     class ModelsHandler(BaseHTTPRequestHandler):
-        """Answers GET /v1/models; every other path is an error response."""
+        """Answers GET on the configured paths; every other request is an error."""
 
         def do_GET(self) -> None:
             status, payload = self.route()
@@ -57,13 +61,20 @@ def build_handler(model_ids: List[str], token: Optional[str]) -> type:
 
         def route(self) -> Tuple[int, dict]:
             """Return the (status, payload) for the current request."""
-            if self.path != "/v1/models":
+            if self.path not in paths:
                 return 404, {"error": "not found"}
             if token is not None and self.headers.get("Authorization") != "Bearer " + token:
                 return 401, {"error": "unauthorized"}
             return 200, {"object": "list", "data": [{"id": model_id} for model_id in model_ids]}
 
     return ModelsHandler
+
+
+def tls_context(certificate: str, key: str) -> ssl.SSLContext:
+    """Build a server-side TLS context from a certificate and its key."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(certificate, key)
+    return context
 
 
 def write_port_file(path: str, port: int) -> None:
@@ -79,9 +90,12 @@ def write_port_file(path: str, port: int) -> None:
 
 def parse_args(argv: List[str]) -> argparse.Namespace:
     """Parse the command line."""
-    parser = argparse.ArgumentParser(description="Fake OpenAI-compatible /v1/models server for tests.")
+    parser = argparse.ArgumentParser(description="Fake OpenAI-compatible model-list server for tests.")
     parser.add_argument("--portfile", required=True, help="file that receives the port number once listening")
     parser.add_argument("--token", default=None, help="bearer token clients must present (unchecked when omitted)")
+    parser.add_argument("--path", action="append", dest="paths", default=None, help="path that lists models (repeatable)")
+    parser.add_argument("--tls-cert", default=None, help="certificate to serve HTTPS with")
+    parser.add_argument("--tls-key", default=None, help="private key for --tls-cert")
     parser.add_argument("model_ids", nargs="*", help="model ids to list")
     return parser.parse_args(argv)
 
@@ -89,7 +103,9 @@ def parse_args(argv: List[str]) -> argparse.Namespace:
 def main() -> None:
     """Listen on a free localhost port and serve requests until killed."""
     args = parse_args(sys.argv[1:])
-    server = ModelsServer(("127.0.0.1", 0), build_handler(args.model_ids, args.token))
+    server = ModelsServer(("127.0.0.1", 0), build_handler(args.model_ids, args.token, args.paths or ["/v1/models"]))
+    if args.tls_cert is not None:
+        server.socket = tls_context(args.tls_cert, args.tls_key).wrap_socket(server.socket, server_side=True)
     write_port_file(args.portfile, server.server_address[1])
     server.serve_forever()
 

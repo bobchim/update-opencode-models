@@ -3,7 +3,7 @@
 #
 # Every test runs update.sh against a throwaway $HOME holding a native
 # OpenCode V2 config, with a local fake server standing in for the provider's
-# OpenAI-compatible /v1/models endpoint. The real ~/.config/opencode and
+# OpenAI-compatible model list. The real ~/.config/opencode and
 # ~/.local/share/opencode are never read or written.
 #
 # Usage: tests/test_update.sh        (exit status 0 = every assertion passed)
@@ -25,6 +25,8 @@ for dependency in curl jq python3; do
         exit 0
     fi
 done
+# The HTTPS tests also need openssl; without it they are skipped one by one.
+if command -v openssl > /dev/null 2>&1; then HAVE_OPENSSL=1; else HAVE_OPENSSL=0; fi
 
 tests_setup || { echo "FAIL: could not create a scratch directory"; exit 1; }
 
@@ -164,6 +166,58 @@ test_direct_mode_keeps_raw_ids() {
     assert_eq "ids are neither stripped nor deduplicated" "$expected" "$(alpha_models)"
 }
 
+test_https_baseurl() {
+    [ "$HAVE_OPENSSL" = 1 ] || { skip "openssl is not installed"; return 0; }
+    start_tls_server "$TOKEN" "kept-model" || return 1
+    trust_ca "$TLS_CA"
+    write_config "$(v2_config "https://127.0.0.1:$SERVER_PORT/v1" '{"kept-model":{}}')"
+    write_auth "alpha=$TOKEN"
+
+    run_update
+
+    assert_eq "exit status is 0" 0 "$RUN_RC"
+    assert_output "fetches the models over https" "Updated alpha (127.0.0.1:$SERVER_PORT): 1 models (1 kept as-is)"
+    assert_not_output "no fetch warning for alpha" "Failed to fetch models from alpha"
+}
+
+test_https_rejects_untrusted_certificate() {
+    [ "$HAVE_OPENSSL" = 1 ] || { skip "openssl is not installed"; return 0; }
+    start_tls_server "$TOKEN" "new-model" || return 1
+    write_config "$(v2_config "https://127.0.0.1:$SERVER_PORT/v1" '{"kept-model":{}}')"
+    write_auth "alpha=$TOKEN"
+
+    run_update
+
+    assert_eq "exit status is 0" 0 "$RUN_RC"
+    assert_output "says the certificate is not trusted" \
+        "Failed to fetch models from alpha (127.0.0.1:$SERVER_PORT): TLS certificate not trusted"
+    assert_eq "models are left untouched" '{"kept-model":{}}' "$(alpha_models)"
+}
+
+test_keeps_baseurl_path_prefix() {
+    SERVER_PATHS="/api/v1/models"
+    start_server "$TOKEN" "kept-model" || return 1
+    write_config "$(v2_config "http://127.0.0.1:$SERVER_PORT/api/v1/" '{"kept-model":{}}')"
+    write_auth "alpha=$TOKEN"
+
+    run_update
+
+    assert_eq "exit status is 0" 0 "$RUN_RC"
+    assert_output "requests <baseURL>/models, keeping the path prefix" "Updated alpha (127.0.0.1:$SERVER_PORT): 1 models (1 kept as-is)"
+    assert_not_output "does not fall back to /v1/models" "HTTP status 404"
+}
+
+test_baseurl_without_scheme_defaults_to_http() {
+    start_server "$TOKEN" "kept-model" || return 1
+    write_config "$(v2_config "127.0.0.1:$SERVER_PORT/v1" '{"kept-model":{}}')"
+    write_auth "alpha=$TOKEN"
+
+    run_update
+
+    assert_eq "exit status is 0" 0 "$RUN_RC"
+    assert_output "treats a scheme-less baseURL as http" "Updated alpha (127.0.0.1:$SERVER_PORT): 1 models (1 kept as-is)"
+}
+
 run_test "--help prints usage and exits 0" test_help
 run_test "finds providers in a V2 config and reads settings.baseURL" test_finds_v2_providers
 run_test "keeps customizations, adds new models, removes stale ones" test_merges_models
@@ -172,11 +226,15 @@ run_test "--dry-run reports without writing" test_dry_run_writes_nothing
 run_test "skips a provider that has no API key" test_skips_provider_without_key
 run_test "skips a provider whose backend rejects the key" test_reports_fetch_failures
 run_test "--direct keeps raw model ids" test_direct_mode_keeps_raw_ids
+run_test "honours an https baseURL" test_https_baseurl
+run_test "refuses an HTTPS endpoint whose certificate is not trusted" test_https_rejects_untrusted_certificate
+run_test "keeps the path prefix of a baseURL" test_keeps_baseurl_path_prefix
+run_test "treats a baseURL without a scheme as http" test_baseurl_without_scheme_defaults_to_http
 
 echo ""
 if [ "$FAIL_COUNT" -eq 0 ]; then
-    echo "All tests passed ($PASS_COUNT assertions)."
+    echo "All tests passed ($PASS_COUNT assertions, $SKIP_COUNT skipped)."
 else
-    echo "$FAIL_COUNT assertion(s) failed, $PASS_COUNT passed."
+    echo "$FAIL_COUNT assertion(s) failed, $PASS_COUNT passed, $SKIP_COUNT skipped."
 fi
 [ "$FAIL_COUNT" -eq 0 ]

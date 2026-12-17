@@ -243,7 +243,8 @@ get_api_key() {
     echo "$key"
 }
 
-# Extract host:port from baseURL
+# Short host[:port] label for a baseURL, used in log lines only. The request
+# itself is built from the full baseURL (see models_url).
 # Input: http://192.0.2.10:8888/v1 -> Output: 192.0.2.10:8888
 extract_host_port() {
     local url="$1"
@@ -268,6 +269,21 @@ get_baseurl() {
     baseurl=$(baseurl_path)
 
     jq -r "$root.\"$provider\".$baseurl // \"\" " "$config_file" 2>/dev/null || echo ""
+}
+
+# Build the URL of a provider's OpenAI-compatible model list from its baseURL.
+# The scheme and any path prefix are kept exactly as configured, because that
+# is the endpoint OpenCode itself talks to. A baseURL without a scheme is
+# treated as http, as earlier versions of this script did.
+models_url() {
+    local url="$1"
+
+    case "$url" in
+        http://*|https://*) ;;
+        *) url="http://$url" ;;
+    esac
+
+    echo "${url%/}/models"
 }
 
 # Get existing models for a provider from config
@@ -315,7 +331,7 @@ normalize_model_list() {
 # Fetch models from an OpenAI-compatible API endpoint into FETCHED_MODELS.
 # On failure, sets FETCH_ERROR to a human-readable reason and returns 1.
 fetch_models_from_server() {
-    local host_port="$1"
+    local url="$1"
     local api_key="$2"
     local body_file="/tmp/models_fetch_$$.json"
 
@@ -330,12 +346,14 @@ fetch_models_from_server() {
     local http_code
     local curl_exit=0
     http_code=$(curl -s --max-time "$FETCH_TIMEOUT" -o "$body_file" -w "%{http_code}" \
-        "http://${host_port}/v1/models" \
+        "$url" \
         -H "accept: application/json" \
         -H "Authorization: Bearer $api_key") || curl_exit=$?
 
     if [ "$curl_exit" -eq 28 ]; then
         FETCH_ERROR="timed out after ${FETCH_TIMEOUT}s"
+    elif [ "$curl_exit" -eq 60 ]; then
+        FETCH_ERROR="TLS certificate not trusted (curl exit 60; add the CA to the system trust store or point curl at it via ~/.curlrc)"
     elif [ "$curl_exit" -ne 0 ]; then
         FETCH_ERROR="curl exited with code $curl_exit"
     elif [ "$http_code" != "200" ]; then
@@ -505,8 +523,9 @@ while IFS= read -r provider; do
         continue
     fi
 
-    # Extract host:port from URL
+    # Short label for log lines, and the model-list URL built from the baseURL
     HOST_PORT=$(extract_host_port "$BASE_URL")
+    MODELS_URL=$(models_url "$BASE_URL")
 
     # Get API key (auth.json first; V1 shape falls back to inline options.apiKey)
     API_KEY=$(get_api_key "$provider" "$AUTH_FILE" "$CONFIG_FILE")
@@ -517,7 +536,7 @@ while IFS= read -r provider; do
     fi
 
     # Fetch models from server (FETCH_ERROR holds the reason on failure)
-    if ! fetch_models_from_server "$HOST_PORT" "$API_KEY"; then
+    if ! fetch_models_from_server "$MODELS_URL" "$API_KEY"; then
         log_warn "Failed to fetch models from $provider ($HOST_PORT): ${FETCH_ERROR:-unknown error} - skipped"
         continue
     fi

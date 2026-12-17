@@ -3,8 +3,8 @@
 #
 # Each test gets a throwaway $HOME (HOME_DIR) holding a native OpenCode V2
 # config and auth file, plus a local fake server (start_server) that stands in
-# for a provider's OpenAI-compatible /v1/models endpoint. Nothing here reads
-# or writes the real ~/.config/opencode or ~/.local/share/opencode.
+# for a provider's OpenAI-compatible model list. Nothing here reads or writes
+# the real ~/.config/opencode or ~/.local/share/opencode.
 #
 # Written for bash 3.2 (what /bin/bash is on macOS): no associative arrays,
 # and fixture JSON is built with jq instead of hand-quoted strings, because
@@ -29,9 +29,14 @@ OUT_FILE=""      # combined stdout/stderr of the last update.sh run
 RUN_RC=0         # exit status of the last update.sh run
 SERVER_PID=""    # pid of the current fake server
 SERVER_PORT=""   # port the current fake server listens on
+SERVER_PATHS=""  # space-separated paths the current fake server answers
+TLS_CA=""        # certificate the current fake server presents over HTTPS
+TLS_CERT=""      # throwaway certificate file
+TLS_KEY=""       # its private key
 
 PASS_COUNT=0
 FAIL_COUNT=0
+SKIP_COUNT=0
 
 # tests_setup: create the scratch directory and arm the cleanup trap.
 tests_setup() {
@@ -73,11 +78,13 @@ tests_teardown() {
 }
 
 # new_test_home: give the next test a fresh $HOME with the config and auth
-# directories in place.
+# directories in place, and reset the fake-server options to their defaults.
 new_test_home() {
     stop_server
     rm -rf "$HOME_DIR"
     mkdir -p "$(dirname "$CONFIG_PATH")" "$(dirname "$AUTH_PATH")"
+    SERVER_PATHS=""
+    TLS_CA=""
 }
 
 # write_config <json>: install <json> as the test's opencode.json.
@@ -118,22 +125,60 @@ v2_config() {
     }'
 }
 
+# add_v2_provider <id> <baseURL> <models-json>: add an OpenAI-compatible V2
+# provider to the test config.
+add_v2_provider() {
+    jq --arg id "$1" --arg url "$2" --argjson models "$3" \
+        '.providers[$id] = {name: $id, package: "aisdk:@ai-sdk/openai-compatible", settings: {baseURL: $url}, models: $models}' \
+        "$CONFIG_PATH" > "$CONFIG_PATH.tmp" && mv "$CONFIG_PATH.tmp" "$CONFIG_PATH"
+}
+
 # alpha_url: print the OpenAI-compatible base URL of the current fake server.
 alpha_url() {
     printf 'http://127.0.0.1:%s/v1' "$SERVER_PORT"
 }
 
-# start_server <token> <model-id> ...: run the fake /v1/models backend listing
-# the given model ids. SERVER_PORT is set once it is listening. A server that
-# fails to come up is recorded as a failed assertion.
+# make_test_cert: create a throwaway self-signed certificate for 127.0.0.1 in
+# the scratch directory (TLS_CERT, TLS_KEY). Exits non-zero if openssl is
+# missing or fails.
+make_test_cert() {
+    TLS_CERT="$WORK_DIR/server.crt"
+    TLS_KEY="$WORK_DIR/server.key"
+    cat > "$WORK_DIR/openssl.cnf" <<'EOF'
+[req]
+prompt = no
+distinguished_name = dn
+x509_extensions = ext
+
+[dn]
+CN = 127.0.0.1
+
+[ext]
+subjectAltName = IP:127.0.0.1
+basicConstraints = CA:TRUE
+EOF
+    openssl req -x509 -newkey rsa:2048 -nodes -days 2 \
+        -keyout "$TLS_KEY" -out "$TLS_CERT" -config "$WORK_DIR/openssl.cnf" > /dev/null 2>&1
+}
+
+# start_server <token> <model-id> ...: run the fake model-list backend with
+# the given model ids. It answers SERVER_PATHS (default /v1/models) and, when
+# TLS_CA is set, speaks HTTPS. SERVER_PORT is set once it is listening. A
+# server that fails to come up is recorded as a failed assertion.
 start_server() {
     local token="$1"
     shift
-    local port_file="$WORK_DIR/server_port" waited=0
+    local port_file="$WORK_DIR/server_port" waited=0 path
+    local args=(--portfile "$port_file" --token "$token")
     stop_server
     rm -f "$port_file"
-    python3 "$SERVER_PY" --portfile "$port_file" --token "$token" -- "$@" \
-        > "$WORK_DIR/server.log" 2>&1 &
+    for path in ${SERVER_PATHS:-/v1/models}; do
+        args+=(--path "$path")
+    done
+    if [ -n "$TLS_CA" ]; then
+        args+=(--tls-cert "$TLS_CERT" --tls-key "$TLS_KEY")
+    fi
+    python3 "$SERVER_PY" "${args[@]}" -- "$@" > "$WORK_DIR/server.log" 2>&1 &
     SERVER_PID=$!
     while [ ! -s "$port_file" ] && [ "$waited" -lt 600 ]; do
         if ! kill -0 "$SERVER_PID" 2>/dev/null; then
@@ -151,6 +196,24 @@ start_server() {
         return 1
     fi
     SERVER_PORT="$(cat "$port_file")"
+}
+
+# start_tls_server <token> <model-id> ...: like start_server, but over HTTPS
+# with a throwaway self-signed certificate. TLS_CA holds that certificate; a
+# test that wants update.sh to trust it has to call trust_ca first.
+start_tls_server() {
+    if ! make_test_cert; then
+        fail "could not create the throwaway TLS certificate (is openssl installed?)"
+        return 1
+    fi
+    TLS_CA="$TLS_CERT"
+    start_server "$@"
+}
+
+# trust_ca <certificate>: make curl, as update.sh runs it with the test $HOME,
+# trust <certificate>, through the .curlrc in that home directory.
+trust_ca() {
+    printf 'cacert = "%s"\n' "$1" > "$HOME_DIR/.curlrc"
 }
 
 # report_server_log <reason>: fail the current test and echo the fake server's
@@ -192,6 +255,12 @@ ok() {
 fail() {
     FAIL_COUNT=$((FAIL_COUNT + 1))
     echo "  FAIL: $1"
+}
+
+# skip <reason>: record a test that could not run.
+skip() {
+    SKIP_COUNT=$((SKIP_COUNT + 1))
+    echo "  SKIP: $1"
 }
 
 # assert_eq <name> <expected> <actual>

@@ -12,23 +12,31 @@ It works with both config shapes OpenCode V2 accepts: the native V2 shape
 ## First-time setup
 
 `setup.sh` (needs only `jq`) prepares `~/.config/opencode/opencode.json` on a
-new machine:
+new machine. It asks for the provider name and server address — Enter accepts
+the defaults, `boilerx` and `10.31.10.50:8000` — and then:
 
 - No config file yet → writes a default config: the schema, `autoupdate`, a
-  `permission` block, and the `boilerx` provider with an empty model list.
-- Config exists but has no `boilerx` → adds **only** the `boilerx` provider.
+  `permission` block, and the provider with an empty model list.
+- Config exists but has no such provider → adds **only** that provider.
   Everything else in the file is left untouched; a backup is written first.
-- `boilerx` already configured (under either `provider` or `providers`) → does
-  nothing. An existing entry is never overwritten.
+- Provider already configured (under either `provider` or `providers`) → asks
+  whether to overwrite **only its address** (`baseURL`), showing the current
+  one; the models, key and every other setting of the entry are kept, and a
+  backup is written first. Declining, or just pressing Enter, leaves the file
+  as it is.
+- After creating the config or adding the provider it runs
+  `opencode auth login <provider>`, so OpenCode itself prompts for the API key
+  and stores it in its credential database (`opencode.db`), where `update.sh`
+  reads it from.
 
 ```bash
 ./setup.sh [--dry-run] [--help]
 ```
 
-The provider's name and address are the `PROVIDER_*` variables at the top of
-the script. The setup does not include an API key: add one with
-`opencode auth login` (or `options.apiKey` in the config), then run
-`./update.sh` to fill in the model list.
+The address may be `host:port` or a full URL; it becomes the provider's
+`baseURL` (`10.31.10.50:8000` → `http://10.31.10.50:8000/v1`; an address already
+ending in `/v1` is kept as is). Then run `./update.sh` to fill in the model
+list.
 
 `setup.sh` writes the V1 shape (`provider` / `options`). Added to a config that
 uses the native V2 `providers` map, it yields a mixed config, which OpenCode
@@ -39,6 +47,8 @@ accepts.
 - `bash`
 - `curl`
 - `jq`
+- `sqlite3`, to read OpenCode's credential store (optional — without it only a
+  V1 inline `options.apiKey` can supply a key)
 
 ## Usage
 
@@ -146,8 +156,8 @@ cp /tmp/opencode_backup_<timestamp>.json ~/.config/opencode/opencode.json
 
   | Shape | Providers live under | Endpoint | API key |
   |-------|----------------------|----------|---------|
-  | v2 (native) | `providers.<id>` | `settings.baseURL` | `auth.json` |
-  | v1 (legacy) | `provider.<id>` | `options.baseURL` | `auth.json`, then inline `options.apiKey` |
+  | v2 (native) | `providers.<id>` | `settings.baseURL` | `opencode.db` |
+  | v1 (legacy) | `provider.<id>` | `options.baseURL` | `opencode.db`, then inline `options.apiKey` |
 
   If both `providers` and `provider` are present, the V2 map is used. The
   script never rewrites the config from one shape to the other.
@@ -157,8 +167,11 @@ cp /tmp/opencode_backup_<timestamp>.json ~/.config/opencode/opencode.json
   a scheme is treated as `http://`. Certificates are verified the way your
   `curl` verifies them, so an internal CA has to be in the system trust store or
   named in `~/.curlrc` (`cacert = /path/to/ca.pem`).
-- API keys come from `~/.local/share/opencode/auth.json`; for the V1 shape the
-  provider's inline `options.apiKey` is used as a fallback.
+- API keys come from OpenCode's credential database,
+  `~/.local/share/opencode/opencode.db` (`OPENCODE_DB` overrides the path), so
+  a key stored by `opencode auth login` is found without any further step; the
+  script needs `sqlite3` for that. For the V1 shape the provider's inline
+  `options.apiKey` is used as a fallback.
 - A provider is skipped with a warning if it has no `baseURL`, no API key, or is
   unreachable. The warning includes the reason (timeout, HTTP status, etc.).
 - `FETCH_TIMEOUT` (top of the script, default 30s) is how long to wait for a

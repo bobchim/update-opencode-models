@@ -26,7 +26,9 @@
 # -----------------------------------------------------------------------------
 
 CONFIG_FILE="$HOME/.config/opencode/opencode.json"
-AUTH_FILE="$HOME/.local/share/opencode/auth.json"
+# OpenCode's credential store (SQLite). OPENCODE_DB overrides the location,
+# as it does for OpenCode itself.
+OPENCODE_DB="${OPENCODE_DB:-$HOME/.local/share/opencode/opencode.db}"
 
 TEMP_FILE="/tmp/opencode_updated_$$.json"
 BACKUP_FILE="/tmp/opencode_backup_$(date +%Y%m%d_%H%M%S).json"
@@ -250,22 +252,21 @@ get_providers_from_config() {
     echo "$providers"
 }
 
-# Get API key for a provider: first from auth.json, then, for the V1 shape,
-# from the provider's inline options.apiKey in opencode.json.
+# Get the API key for a provider from OpenCode's credential database, falling
+# back (V1 shape only) to the provider's inline options.apiKey. OpenCode stores
+# each credential as {"type","key"} in the credential table, one row per
+# integration id (= provider id); the active row is used.
 get_api_key() {
     local provider="$1"
-    local auth_file="$2"
-    local config_file="${3:-}"
+    local config_file="${2:-}"
     local key=""
 
-    if [ -f "$auth_file" ]; then
-        # Try to get key for this provider (may be nested under "type"/"key" or at root)
-        key=$(jq -r ".$provider.key // \"\" " "$auth_file" 2>/dev/null) || true
-
-        if [ -z "$key" ]; then
-            # Try direct lookup at root level (some keys are stored as .<name>)
-            key=$(jq -r "if has(\"$provider\") then .\"$provider\".key // \"\" else \"\" end" "$auth_file" 2>/dev/null) || true
-        fi
+    if command -v sqlite3 &> /dev/null && [ -f "$OPENCODE_DB" ]; then
+        key=$(sqlite3 -readonly "$OPENCODE_DB" "
+            SELECT CASE WHEN json_valid(value) THEN json_extract(value, '\$.key') ELSE value END
+            FROM credential
+            WHERE integration_id = '${provider//\'/\'\'}' AND active = 1
+            LIMIT 1" 2>/dev/null) || key=""
     fi
 
     if [ -z "$key" ] && [ "$CONFIG_SHAPE" = "v1" ] && [ -f "$config_file" ]; then
@@ -747,6 +748,11 @@ if [ "$DIRECT_MODE" = true ]; then STRIP=false; else STRIP=true; fi
 # Limit detection consults the models.dev index once per run (cached).
 load_models_dev_index
 
+# API keys come from OpenCode's SQLite credential store.
+if ! command -v sqlite3 &> /dev/null; then
+    log_warn "sqlite3 not found - API keys can only come from a V1 inline options.apiKey"
+fi
+
 # Step 3: Create backup (skip in dry-run)
 if [ "$DRY_RUN" = true ]; then
     log_info "Dry-run mode: skipping backup creation"
@@ -776,8 +782,8 @@ while IFS= read -r provider; do
     HOST_PORT=$(extract_host_port "$BASE_URL")
     MODELS_URL=$(models_url "$BASE_URL")
 
-    # Get API key (auth.json first; V1 shape falls back to inline options.apiKey)
-    API_KEY=$(get_api_key "$provider" "$AUTH_FILE" "$CONFIG_FILE")
+    # Get API key (OpenCode's credential database; V1 shape falls back to inline options.apiKey)
+    API_KEY=$(get_api_key "$provider" "$CONFIG_FILE")
 
     if [ -z "$API_KEY" ]; then
         log_warn "No API key for $provider - skipped"

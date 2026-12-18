@@ -2,14 +2,20 @@
 
 # =============================================================================
 # OpenCode First-Time Setup
-# Prepares ~/.config/opencode/opencode.json on a new machine:
+# Prepares ~/.config/opencode/opencode.json on a new machine. Asks for the
+# provider name and server address (defaults: boilerx, 10.31.10.50:8000), then:
 #   - no config file yet          -> writes the default config below, including
-#                                    the "boilerx" provider with an empty model list
-#   - config exists, no boilerx   -> adds ONLY the "boilerx" provider; everything
+#                                    the provider with an empty model list
+#   - config exists, no such provider -> adds ONLY that provider; everything
 #                                    else in the file is left untouched
-#   - boilerx already configured  -> does nothing; an existing entry is never
-#                                    overwritten (checked under "provider" and
-#                                    "providers")
+#   - provider already configured -> asks whether to replace ONLY its address
+#                                    (baseURL); the models, key and every other
+#                                    setting of the entry are kept (checked under
+#                                    "provider" and "providers")
+#   - after creating the config or adding the provider, runs
+#     "opencode auth login <provider>" so OpenCode prompts for the API key
+#     itself and stores it in its credential database, where update.sh reads
+#     it from.
 # Run update.sh afterwards to fill in the provider's model list.
 # =============================================================================
 
@@ -21,10 +27,14 @@ CONFIG_FILE="$HOME/.config/opencode/opencode.json"
 CONFIG_DIR=$(dirname "$CONFIG_FILE")
 BACKUP_DIR="/tmp"
 
-# The one provider this script adds.
-PROVIDER_NAME="boilerx"
+# Defaults offered when the prompts below are answered with Enter.
+DEFAULT_PROVIDER_NAME="boilerx"
+DEFAULT_PROVIDER_ADDRESS="10.31.10.50:8000"
 PROVIDER_NPM="@ai-sdk/openai-compatible"
-PROVIDER_BASE_URL="http://10.31.10.50:8000/v1"
+
+# Set from the prompts in the main script (the defaults in --dry-run).
+PROVIDER_NAME=""
+PROVIDER_BASE_URL=""
 
 # Default config written when no config file exists yet. The "provider" map is
 # filled in from the variables above; the model list is left empty for
@@ -73,13 +83,18 @@ DRY_RUN=false
 
 USAGE="Usage: $(basename "$0") [--dry-run] [--help]
 
-First-time setup of opencode.json. Writes the default config when the file does
-not exist yet; otherwise adds the \"$PROVIDER_NAME\" provider ($PROVIDER_BASE_URL)
-only if it is not configured yet. An existing $PROVIDER_NAME entry is never
-overwritten, and nothing else in an existing config is modified.
+First-time setup of opencode.json. Asks for the provider name and server
+address (defaults: $DEFAULT_PROVIDER_NAME, $DEFAULT_PROVIDER_ADDRESS), writes
+the default config when the file does not exist yet or adds only that provider
+to an existing one, then runs \"opencode auth login <provider>\" so OpenCode
+prompts for the API key and stores it in its credential database (where
+update.sh reads it from). If the provider is already configured, it asks
+whether to overwrite only its address; nothing else in an existing config is
+ever modified.
 
 Options:
-  --dry-run  Print what would be written, but do not touch any file.
+  --dry-run  Print what would be written and run, using the default provider
+             name and address, but do not prompt or touch any file.
   --help     Show this help and exit.
 "
 
@@ -130,6 +145,61 @@ parse_args() {
     done
 }
 
+# Ask for a value, offering a default, and store it in the named global
+# variable. An empty answer, or a non-interactive stdin (EOF), selects the
+# default.
+prompt_with_default() {
+    local var="$1"
+    local prompt="$2"
+    local default="$3"
+    local answer=""
+
+    printf '%s' "$prompt"
+    IFS= read -r answer || answer=""
+    if [ -z "$answer" ]; then
+        answer="$default"
+    fi
+    printf -v "$var" '%s' "$answer"
+}
+
+# Turn a typed server address into the provider's baseURL: an address without
+# a scheme gets http://, and /v1 is appended unless the path already ends with it.
+#   10.31.10.50:8000              -> http://10.31.10.50:8000/v1
+#   https://gw.example.com        -> https://gw.example.com/v1
+#   https://gw.example.com/api/v1 -> https://gw.example.com/api/v1
+normalize_base_url() {
+    local address="$1"
+
+    address="${address%/}"
+    case "$address" in
+        http://*|https://*) ;;
+        *) address="http://$address" ;;
+    esac
+    case "$address" in
+        */v1) ;;
+        *) address="$address/v1" ;;
+    esac
+
+    echo "$address"
+}
+
+# Hand the API key to OpenCode itself: "opencode auth login" prompts for it and
+# stores it in OpenCode's credential database, which is also where update.sh
+# reads it from.
+run_auth_login() {
+    if ! command -v opencode &> /dev/null; then
+        log_warn "opencode not found - once it is installed, run: opencode auth login $PROVIDER_NAME"
+        return 0
+    fi
+
+    log_info "Starting opencode auth login for $PROVIDER_NAME - enter the API key when prompted"
+    if opencode auth login "$PROVIDER_NAME"; then
+        log_ok "API key stored for $PROVIDER_NAME"
+    else
+        log_warn "opencode auth login did not complete - run it yourself: opencode auth login $PROVIDER_NAME"
+    fi
+}
+
 # The provider entry this script adds, in the V1 "provider.<id>" shape used by
 # DEFAULT_CONFIG, with an empty model list.
 provider_json() {
@@ -152,6 +222,43 @@ with_provider() {
     jq --arg name "$PROVIDER_NAME" --argjson p "$(provider_json)" '.provider[$name] = $p'
 }
 
+# The provider's current baseURL, from whichever map holds it (V1 first).
+get_provider_base_url() {
+    local config_file="$1"
+
+    jq -r --arg name "$PROVIDER_NAME" \
+        '(.provider[$name].options.baseURL // .providers[$name].settings.baseURL) // ""' \
+        "$config_file" 2>/dev/null || echo ""
+}
+
+# Print the config file with PROVIDER_NAME's baseURL replaced by url in every
+# map that holds the provider (V1 options.baseURL, V2 settings.baseURL). The
+# rest of the entry, and the rest of the file, is passed through unchanged.
+overwrite_provider_base_url() {
+    local config_file="$1"
+    local url="$2"
+
+    jq --arg name "$PROVIDER_NAME" --arg url "$url" '
+        (if (.provider[$name]? // null) != null
+         then .provider = (.provider | .[$name].options.baseURL = $url) else . end)
+        | (if (.providers[$name]? // null) != null
+           then .providers = (.providers | .[$name].settings.baseURL = $url) else . end)
+    ' "$config_file"
+}
+
+# Ask a yes/no question on stdin and return 0 only for an explicit yes.
+# Anything else, including an empty answer or a non-interactive stdin, is no.
+confirm() {
+    local answer=""
+
+    printf '%s' "$1"
+    IFS= read -r answer || answer=""
+    case "$answer" in
+        [yY]|[yY][eE][sS]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
 # Write json to the config file atomically: write a sibling temp file, then
 # rename it into place. An existing file keeps its mode; a new file is 0600.
 write_config() {
@@ -164,6 +271,22 @@ write_config() {
     fi
     printf '%s\n' "$json" > "$tmp" || { rm -f "$tmp"; return 1; }
     mv -f "$tmp" "$CONFIG_FILE"
+}
+
+# Back up the existing config, then replace it with json.
+backup_and_write_config() {
+    local json="$1"
+
+    BACKUP_FILE="$BACKUP_DIR/opencode_backup_$(date +%Y%m%d_%H%M%S).json"
+    cp "$CONFIG_FILE" "$BACKUP_FILE" || {
+        echo "[ERROR] Could not back up $CONFIG_FILE - leaving it untouched"
+        return 1
+    }
+    log_info "Backup created: $BACKUP_FILE"
+    write_config "$json" || {
+        echo "[ERROR] Failed to write $CONFIG_FILE (original backed up at $BACKUP_FILE)"
+        return 1
+    }
 }
 
 # -----------------------------------------------------------------------------
@@ -188,6 +311,25 @@ if ! check_dependencies; then
     exit 1
 fi
 
+# Ask for the provider (the defaults are used on Enter, and always in dry-run).
+if [ "$DRY_RUN" = true ]; then
+    PROVIDER_NAME="$DEFAULT_PROVIDER_NAME"
+    PROVIDER_BASE_URL=$(normalize_base_url "$DEFAULT_PROVIDER_ADDRESS")
+    log_info "[DRY-RUN] Would ask for the provider name [$DEFAULT_PROVIDER_NAME] and server address [$DEFAULT_PROVIDER_ADDRESS]"
+else
+    prompt_with_default PROVIDER_NAME "Provider name (opencode provider id) [$DEFAULT_PROVIDER_NAME]: " "$DEFAULT_PROVIDER_NAME"
+    prompt_with_default PROVIDER_ADDRESS "Server address, host:port or URL [$DEFAULT_PROVIDER_ADDRESS]: " "$DEFAULT_PROVIDER_ADDRESS"
+    PROVIDER_BASE_URL=$(normalize_base_url "$PROVIDER_ADDRESS")
+fi
+
+case "$PROVIDER_NAME" in
+    ""|*[!A-Za-z0-9_-]*)
+        echo "[ERROR] Provider name must not be empty and may only contain letters, digits, '-' and '_' (got: $PROVIDER_NAME)"
+        exit 1
+        ;;
+esac
+log_info "Provider $PROVIDER_NAME at $PROVIDER_BASE_URL"
+
 NEW_CONFIG=""
 
 if [ ! -f "$CONFIG_FILE" ]; then
@@ -201,6 +343,7 @@ if [ ! -f "$CONFIG_FILE" ]; then
     if [ "$DRY_RUN" = true ]; then
         log_info "[DRY-RUN] Would create $CONFIG_FILE with the default config and provider $PROVIDER_NAME"
         echo "$NEW_CONFIG"
+        log_info "[DRY-RUN] Would then run: opencode auth login $PROVIDER_NAME"
         exit 0
     fi
 
@@ -214,14 +357,46 @@ if [ ! -f "$CONFIG_FILE" ]; then
     }
     log_ok "Created $CONFIG_FILE with provider $PROVIDER_NAME ($PROVIDER_BASE_URL)"
 else
-    # An existing config is only ever added to, never rewritten.
+    # An existing config is only ever added to, or the one provider's address
+    # replaced; nothing else in it is rewritten.
     if ! jq -e 'type == "object"' "$CONFIG_FILE" >/dev/null 2>&1; then
         echo "[ERROR] $CONFIG_FILE is not a JSON object - leaving it untouched"
         exit 1
     fi
 
     if provider_configured "$CONFIG_FILE"; then
-        log_ok "Provider $PROVIDER_NAME is already configured in $CONFIG_FILE - nothing to do"
+        # The provider exists: offer to point it at the new address, and change
+        # nothing else. The stored API key does not depend on the address, so
+        # opencode auth login is not run here.
+        CURRENT_URL=$(get_provider_base_url "$CONFIG_FILE")
+        CURRENT_LABEL="${CURRENT_URL:-<no baseURL>}"
+
+        if [ "$CURRENT_URL" = "$PROVIDER_BASE_URL" ]; then
+            log_ok "Provider $PROVIDER_NAME is already configured at $PROVIDER_BASE_URL - nothing to do"
+            log_info "To set or replace its API key: opencode auth login $PROVIDER_NAME"
+            exit 0
+        fi
+
+        if [ "$DRY_RUN" = true ]; then
+            log_info "[DRY-RUN] Provider $PROVIDER_NAME is already configured at $CURRENT_LABEL"
+            log_info "[DRY-RUN] Would ask whether to overwrite its address with $PROVIDER_BASE_URL (everything else kept)"
+            exit 0
+        fi
+
+        if ! confirm "Provider $PROVIDER_NAME is already configured at $CURRENT_LABEL. Overwrite its address with $PROVIDER_BASE_URL? [y/N]: "; then
+            echo ""
+            log_ok "Keeping the existing configuration for $PROVIDER_NAME"
+            log_info "To set or replace its API key: opencode auth login $PROVIDER_NAME"
+            exit 0
+        fi
+
+        NEW_CONFIG=$(overwrite_provider_base_url "$CONFIG_FILE" "$PROVIDER_BASE_URL") || {
+            echo "[ERROR] Failed to update the address of $PROVIDER_NAME"
+            exit 1
+        }
+        backup_and_write_config "$NEW_CONFIG" || exit 1
+        log_ok "Updated provider $PROVIDER_NAME address: $CURRENT_LABEL -> $PROVIDER_BASE_URL (everything else kept)"
+        log_info "To set or replace its API key: opencode auth login $PROVIDER_NAME"
         exit 0
     fi
 
@@ -234,26 +409,20 @@ else
     if [ "$DRY_RUN" = true ]; then
         log_info "[DRY-RUN] Would add provider $PROVIDER_NAME to $CONFIG_FILE; everything else stays as-is"
         provider_json | jq .
+        log_info "[DRY-RUN] Would then run: opencode auth login $PROVIDER_NAME"
         exit 0
     fi
 
-    BACKUP_FILE="$BACKUP_DIR/opencode_backup_$(date +%Y%m%d_%H%M%S).json"
-    cp "$CONFIG_FILE" "$BACKUP_FILE" || {
-        echo "[ERROR] Could not back up $CONFIG_FILE - leaving it untouched"
-        exit 1
-    }
-    log_info "Backup created: $BACKUP_FILE"
-    write_config "$NEW_CONFIG" || {
-        echo "[ERROR] Failed to write $CONFIG_FILE (original backed up at $BACKUP_FILE)"
-        exit 1
-    }
+    backup_and_write_config "$NEW_CONFIG" || exit 1
     log_ok "Added provider $PROVIDER_NAME ($PROVIDER_BASE_URL) to $CONFIG_FILE"
 fi
+
+# The config is in place; let OpenCode collect and store the API key.
+run_auth_login
 
 echo ""
 echo "=========================================="
 echo "Setup Complete!"
 echo "=========================================="
 echo "Next steps:"
-echo "  1. Provide the API key for $PROVIDER_NAME (opencode auth login, or options.apiKey in the config)"
-echo "  2. Run $(dirname "$0")/update.sh to fill in the model list"
+echo "  Run $(dirname "$0")/update.sh to fill in the model list"

@@ -109,17 +109,3 @@ cp /tmp/opencode_backup_<timestamp>.json ~/.config/opencode/opencode.json
 - `FETCH_TIMEOUT` (top of the script, default 30s) is how long to wait for a
   provider's `/v1/models` response. Raise it if a slow backend reports
   `timed out`.
-
-## Tests
-
-```bash
-tests/test_update.sh
-```
-
-The tests run `update.sh` against a throwaway home directory and a local fake
-model-list server, so they never touch your real config or backends. They
-cover the native V2 shape: provider and endpoint lookup, the merge rules,
-`--dry-run`, skipped providers, `--direct`, and the base URL's scheme and path
-(plain `http`, `https`, path prefixes). They need `python3`; the two HTTPS
-tests also need `openssl` and are skipped without it. The legacy V1 shape has
-no tests yet.

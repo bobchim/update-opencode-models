@@ -25,10 +25,15 @@
 # Configuration Variables - Modify these values as needed
 # -----------------------------------------------------------------------------
 
+# OpenCode's own config file
 CONFIG_FILE="$HOME/.config/opencode/opencode.json"
 # OpenCode's credential store (SQLite). OPENCODE_DB overrides the location,
 # as it does for OpenCode itself.
 OPENCODE_DB="${OPENCODE_DB:-$HOME/.local/share/opencode/opencode.db}"
+
+# An inline "{env:NAME}" credential template in opencode.json. The regex is
+# kept in a variable because bash 3.2 cannot parse it inline in [[ =~ ]].
+ENV_TEMPLATE_RE='^\{env:([A-Za-z_][A-Za-z0-9_]*)\}$'
 
 TEMP_FILE="/tmp/opencode_updated_$$.json"
 BACKUP_FILE="/tmp/opencode_backup_$(date +%Y%m%d_%H%M%S).json"
@@ -206,13 +211,19 @@ providers_root() {
     esac
 }
 
-# jq path, relative to a provider object, of the endpoint URL for the active
-# shape: "options.baseURL" (V1) or "settings.baseURL" (V2).
-baseurl_path() {
+# jq path, relative to a provider object, of the settings object for the
+# active shape: "options" (V1) or "settings" (V2).
+settings_path() {
     case "$CONFIG_SHAPE" in
-        v1) echo "options.baseURL" ;;
-        *)  echo "settings.baseURL" ;;
+        v1) echo "options" ;;
+        *)  echo "settings" ;;
     esac
+}
+
+# jq path, relative to a provider object, of the endpoint URL for the active
+# shape, e.g. "options.baseURL" (V1) or "settings.baseURL" (V2).
+baseurl_path() {
+    echo "$(settings_path).baseURL"
 }
 
 # Default model config matching the active shape.
@@ -252,16 +263,24 @@ get_providers_from_config() {
     echo "$providers"
 }
 
-# Get the API key for a provider from OpenCode's credential database, falling
-# back (V1 shape only) to the provider's inline options.apiKey. OpenCode stores
-# each credential as {"type","key"} in the credential table, one row per
-# integration id (= provider id); the active row is used.
+# Get the API key for a provider the way OpenCode resolves it: the credential
+# OpenCode stored (opencode auth login), then the first set environment
+# variable among the provider's "env" names, then the inline apiKey of the
+# active shape (settings.apiKey for V2, options.apiKey for V1). An inline
+# "{env:NAME}" value is expanded from the environment.
+# Sets API_KEY (empty when none is found) and KEY_LOOKED_IN, a description of
+# the places checked, in the caller's shell.
 get_api_key() {
     local provider="$1"
     local config_file="${2:-}"
     local key=""
+    local root name
+
+    API_KEY=""
+    KEY_LOOKED_IN=""
 
     if command -v sqlite3 &> /dev/null && [ -f "$OPENCODE_DB" ]; then
+        KEY_LOOKED_IN="$OPENCODE_DB"
         key=$(sqlite3 -readonly "$OPENCODE_DB" "
             SELECT CASE WHEN json_valid(value) THEN json_extract(value, '\$.key') ELSE value END
             FROM credential
@@ -269,11 +288,35 @@ get_api_key() {
             LIMIT 1" 2>/dev/null) || key=""
     fi
 
-    if [ -z "$key" ] && [ "$CONFIG_SHAPE" = "v1" ] && [ -f "$config_file" ]; then
-        key=$(jq -r ".provider.\"$provider\".options.apiKey // \"\" " "$config_file" 2>/dev/null) || true
+    if [ -z "$key" ] && [ -f "$config_file" ]; then
+        root=$(providers_root)
+        KEY_LOOKED_IN="${KEY_LOOKED_IN:+$KEY_LOOKED_IN, }the provider's env list and $(settings_path).apiKey"
+
+        while [ -z "$key" ] && IFS= read -r name; do
+            case "$name" in
+                ""|[0-9]*|*[!A-Za-z0-9_]*) continue ;;
+            esac
+            key="${!name:-}"
+        done <<< "$(jq -r "$root.\"$provider\".env[]? // empty" "$config_file" 2>/dev/null)"
+
+        if [ -z "$key" ]; then
+            key=$(jq -r "$root.\"$provider\".$(settings_path).apiKey // \"\" " "$config_file" 2>/dev/null) || true
+            # An inline "{env:NAME}" is expanded from the environment; a NAME
+            # that is not a shell variable name yields no key.
+            case "$key" in
+                "{env:"*"}")
+                    if [[ "$key" =~ $ENV_TEMPLATE_RE ]]; then
+                        name="${BASH_REMATCH[1]}"
+                        key="${!name:-}"
+                    else
+                        key=""
+                    fi
+                    ;;
+            esac
+        fi
     fi
 
-    echo "$key"
+    API_KEY="$key"
 }
 
 # Short host[:port] label for a baseURL, used in log lines only. The request
@@ -750,7 +793,7 @@ load_models_dev_index
 
 # API keys come from OpenCode's SQLite credential store.
 if ! command -v sqlite3 &> /dev/null; then
-    log_warn "sqlite3 not found - API keys can only come from a V1 inline options.apiKey"
+    log_warn "sqlite3 not found - API keys can only come from the provider's env list or its inline apiKey"
 fi
 
 # Step 3: Create backup (skip in dry-run)
@@ -782,11 +825,12 @@ while IFS= read -r provider; do
     HOST_PORT=$(extract_host_port "$BASE_URL")
     MODELS_URL=$(models_url "$BASE_URL")
 
-    # Get API key (OpenCode's credential database; V1 shape falls back to inline options.apiKey)
-    API_KEY=$(get_api_key "$provider" "$CONFIG_FILE")
+    # Get API key (OpenCode's credential database, then the provider's env list,
+    # then the inline apiKey of the active shape). Sets API_KEY and KEY_LOOKED_IN.
+    get_api_key "$provider" "$CONFIG_FILE"
 
     if [ -z "$API_KEY" ]; then
-        log_warn "No API key for $provider - skipped"
+        log_warn "No API key for $provider (looked in ${KEY_LOOKED_IN:-nowhere}) - skipped"
         continue
     fi
 

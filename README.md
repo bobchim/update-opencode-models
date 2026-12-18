@@ -156,8 +156,8 @@ cp /tmp/opencode_backup_<timestamp>.json ~/.config/opencode/opencode.json
 
   | Shape | Providers live under | Endpoint | API key |
   |-------|----------------------|----------|---------|
-  | v2 (native) | `providers.<id>` | `settings.baseURL` | `opencode.db` |
-  | v1 (legacy) | `provider.<id>` | `options.baseURL` | `opencode.db`, then inline `options.apiKey` |
+  | v2 (native) | `providers.<id>` | `settings.baseURL` | `opencode.db`, then the provider's `env` variables, then inline `settings.apiKey` |
+  | v1 (legacy) | `provider.<id>` | `options.baseURL` | `opencode.db`, then the provider's `env` variables, then inline `options.apiKey` |
 
   If both `providers` and `provider` are present, the V2 map is used. The
   script never rewrites the config from one shape to the other.
@@ -167,11 +167,13 @@ cp /tmp/opencode_backup_<timestamp>.json ~/.config/opencode/opencode.json
   a scheme is treated as `http://`. Certificates are verified the way your
   `curl` verifies them, so an internal CA has to be in the system trust store or
   named in `~/.curlrc` (`cacert = /path/to/ca.pem`).
-- API keys come from OpenCode's credential database,
-  `~/.local/share/opencode/opencode.db` (`OPENCODE_DB` overrides the path), so
-  a key stored by `opencode auth login` is found without any further step; the
-  script needs `sqlite3` for that. For the V1 shape the provider's inline
-  `options.apiKey` is used as a fallback.
+- API keys are resolved the way OpenCode does: first the credential it stored
+  in `~/.local/share/opencode/opencode.db` (`OPENCODE_DB` overrides the path;
+  needs `sqlite3`), then the first set environment variable named in the
+  provider's `env` list, then the inline key of the shape in use
+  (`settings.apiKey` for V2, `options.apiKey` for V1). An inline `{env:NAME}`
+  value is expanded from the environment. When no key is found, the warning
+  lists the places that were checked.
 - A provider is skipped with a warning if it has no `baseURL`, no API key, or is
   unreachable. The warning includes the reason (timeout, HTTP status, etc.).
 - `FETCH_TIMEOUT` (top of the script, default 30s) is how long to wait for a

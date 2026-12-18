@@ -9,6 +9,31 @@ It works with both config shapes OpenCode V2 accepts: the native V2 shape
 (`providers` / `settings.baseURL`) and the legacy V1 shape (`provider` /
 `options.baseURL`). The shape is detected automatically and never converted.
 
+## First-time setup
+
+`setup.sh` (needs only `jq`) prepares `~/.config/opencode/opencode.json` on a
+new machine:
+
+- No config file yet → writes a default config: the schema, `autoupdate`, a
+  `permission` block, and the `boilerx` provider with an empty model list.
+- Config exists but has no `boilerx` → adds **only** the `boilerx` provider.
+  Everything else in the file is left untouched; a backup is written first.
+- `boilerx` already configured (under either `provider` or `providers`) → does
+  nothing. An existing entry is never overwritten.
+
+```bash
+./setup.sh [--dry-run] [--help]
+```
+
+The provider's name and address are the `PROVIDER_*` variables at the top of
+the script. The setup does not include an API key: add one with
+`opencode auth login` (or `options.apiKey` in the config), then run
+`./update.sh` to fill in the model list.
+
+`setup.sh` writes the V1 shape (`provider` / `options`). Added to a config that
+uses the native V2 `providers` map, it yields a mixed config, which OpenCode
+accepts.
+
 ## Requirements
 
 - `bash`
@@ -18,13 +43,14 @@ It works with both config shapes OpenCode V2 accepts: the native V2 shape
 ## Usage
 
 ```bash
-./update.sh [--direct] [--dry-run] [--help]
+./update.sh [--direct] [--refresh-limits] [--dry-run] [--help]
 ```
 
 | Option | Description |
 |--------|-------------|
 | (none) | Strip the provider prefix from model ids (`gateway/Model` → `Model`) and deduplicate within each provider. |
 | `--direct` | Use the raw model ids as returned, with no stripping or deduplication. |
+| `--refresh-limits` | Also re-sync `limit.context` / `limit.output` of models that already exist, from limit detection (see below). |
 | `--dry-run` | Print what would change without writing anything or creating a backup. |
 | `--help` | Show usage and exit. |
 
@@ -32,25 +58,54 @@ Run `--dry-run` first to preview:
 
 ```bash
 ./update.sh --dry-run
+./update.sh --dry-run --refresh-limits
 ```
 
 ## What is preserved
 
 - Existing models that are still on the server keep their config as-is
-  (`settings`, `variants`, context/output limits, capabilities, etc.).
+  (`settings`, `variants`, context/output limits, capabilities, etc.). The only
+  exception is `--refresh-limits`, which re-syncs their limits from detection.
 - Providers that are unreachable or missing a key are skipped, not modified.
 - Everything outside each provider's `models` object is left untouched.
 
 ## What is updated
 
-- New models returned by the server are added with the default config below.
+- New models returned by the server are added with the default config below,
+  with context/output limits taken from limit detection when available.
 - Models no longer returned by the server are removed.
+
+## Model limits
+
+`limit.context` and `limit.output` of **new** models are detected per model.
+Each field comes from the first source that has it:
+
+1. **The gateway's `/v1/models` fields** — `context_length` (or
+   `max_input_tokens`) and `max_output_tokens`. Most authoritative, because it
+   is the serving upstream.
+2. **The [models.dev](https://models.dev) index**, looked up as
+   `<provider>/<model>` where `<provider>` comes from the model id's prefix
+   (`Z.ai Coding Plan/glm-5.4` → `zai/glm-5.4`). `MODELS_DEV_PROVIDER_MAP` at
+   the top of the script maps prefixes to provider ids; unlisted prefixes are
+   normalized and tried as-is. The same model name has different limits on
+   different providers, so the prefix is what makes the lookup correct.
+3. **`MODEL_LIMITS`** — the fallback when neither source knows the model.
+
+The index (~7 MB) is downloaded at most once per `MODELS_DEV_CACHE_TTL`
+(24h) into `MODELS_DEV_CACHE_FILE`. If it cannot be fetched, the script warns
+and continues with the gateway fields only.
+
+Existing entries are **never** changed by a normal run. To re-sync their limits
+from detection, use `--refresh-limits`; combine it with `--dry-run` to see every
+change first. Fields with no detected value are left as they are, so models no
+source knows (for example self-hosted ones) keep whatever the config says.
 
 ## Default model config
 
 New models are added with a default that matches the config shape in use. The
-context/output limits are shared and set once in `MODEL_LIMITS` near the top of
-the script.
+`limit` shown is the fallback (`MODEL_LIMITS`, set once near the top of the
+script); when limit detection finds a context or output value for the model,
+that value replaces the fallback.
 
 V2 shape (`providers`): `capabilities.tools` is the only tool-related model
 field.

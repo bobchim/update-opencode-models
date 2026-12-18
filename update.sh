@@ -14,8 +14,10 @@
 #
 # Merge behavior (user customizations are preserved):
 #   - Models still present on the server keep their existing config entry as-is
-#     (custom limits, reasoningEffort, etc. are not overwritten)
-#   - Models new to the server are added with the default MODEL_CONFIG
+#     (custom limits, reasoningEffort, etc. are not overwritten); --refresh-limits
+#     re-syncs their limit.context / limit.output from detection
+#   - Models new to the server are added with the default MODEL_CONFIG, with
+#     context/output limits detected from the gateway's model list and models.dev
 #   - Models no longer returned by the server are removed from the config
 # =============================================================================
 
@@ -54,11 +56,28 @@ MODEL_CONFIG=""
 # detect_config_shape; read by providers_root / baseurl_path / select_model_config.
 CONFIG_SHAPE=""
 
+# Limit detection. limit.context / limit.output for models new to a provider
+# are taken from the first source that has them: the gateway's /v1/models
+# fields (context_length or max_input_tokens, max_output_tokens), then the
+# models.dev index keyed by the id's upstream prefix (see
+# MODELS_DEV_PROVIDER_MAP). Undetected fields fall back to MODEL_LIMITS.
+MODELS_DEV_URL="https://models.dev/api.json"
+MODELS_DEV_CACHE_FILE="/tmp/opencode_models_dev.json"
+MODELS_DEV_CACHE_TTL=86400        # seconds the cached index stays fresh (24h)
+MODELS_DEV_TIMEOUT=30             # seconds to wait for the index download
+
+# Gateway model-id prefix -> models.dev provider id, one "prefix=provider" per
+# line. Prefixes not listed are normalized (dots removed, lower-case, other
+# runs of non-alphanumerics -> "-") and tried as a provider id.
+MODELS_DEV_PROVIDER_MAP="Z.ai Coding Plan=zai
+deepseek=deepseek"
+
 # Mode flags (populated by parse_args)
 DIRECT_MODE=false
 DRY_RUN=false
+REFRESH_LIMITS=false
 
-USAGE="Usage: $(basename "$0") [--direct] [--dry-run] [--help]
+USAGE="Usage: $(basename "$0") [--direct] [--refresh-limits] [--dry-run] [--help]
 
 Updates opencode.json with models fetched from each provider's baseURL.
 
@@ -77,7 +96,16 @@ Behavior:
    overwritten. Only models new to the provider get the default config, and
    models that no longer exist on the provider are removed.
 
+   Limits: limit.context and limit.output of new models are detected from, in
+   order, the gateway's /v1/models fields (context_length or max_input_tokens,
+   max_output_tokens) and the models.dev index keyed by the model id's
+   upstream prefix (MODELS_DEV_PROVIDER_MAP). Undetected fields fall back to
+   MODEL_LIMITS. Existing entries are only touched by --refresh-limits.
+
 Options:
+   --refresh-limits  Also re-sync limit.context / limit.output of models that
+              already exist in the config, from the same detection. Combine
+              with --dry-run to preview every change first.
   --dry-run  Compute and print what would change, but do not write to the
              config file (no backup is created either).
   --help     Show this help and exit.
@@ -124,6 +152,10 @@ parse_args() {
                 ;;
             --dry-run)
                 DRY_RUN=true
+                shift
+                ;;
+            --refresh-limits)
+                REFRESH_LIMITS=true
                 shift
                 ;;
             --help|-h)
@@ -328,6 +360,194 @@ normalize_model_list() {
     echo "$out"
 }
 
+# Print each non-empty line of a multi-line string with the given prefix.
+log_lines() {
+    local text="$1"
+    local prefix="$2"
+    local line
+
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        echo "$prefix$line"
+    done <<< "$text"
+}
+
+# Normalize a gateway model-id prefix into a candidate models.dev provider id:
+# dots removed, lower-cased, runs of other non-alphanumerics collapsed to "-".
+normalize_provider_id() {
+    local prefix="$1"
+
+    echo "$prefix" | sed -E 's/[.]//g' | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'
+}
+
+# models.dev provider id for a gateway model-id prefix: MODELS_DEV_PROVIDER_MAP
+# decides when it lists the prefix, otherwise the normalized prefix is used.
+models_dev_provider_for() {
+    local prefix="$1"
+    local line
+
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        case "$line" in
+            "$prefix="*)
+                echo "${line#*=}"
+                return
+                ;;
+        esac
+    done <<< "$MODELS_DEV_PROVIDER_MAP"
+
+    normalize_provider_id "$prefix"
+}
+
+# Build { prefix: models.dev provider id } for every distinct prefix found in
+# the gateway's model entries (the part before the first '/' of each id).
+prefix_provider_map_json() {
+    local entries_json="$1"
+    local out="{}" prefix
+
+    while IFS= read -r prefix; do
+        [ -z "$prefix" ] && continue
+        out=$(jq -cn --arg json "$out" --arg k "$prefix" --arg v "$(models_dev_provider_for "$prefix")" \
+            '($json | fromjson) + {($k): $v}')
+    done <<< "$(jq -r '.[] | .id | select(contains("/")) | split("/")[0]' <<< "$entries_json" 2>/dev/null | sort -u)"
+
+    echo "$out"
+}
+
+# Make the models.dev index available as MODELS_DEV_INDEX: a flat
+# { "provider/model": {context, output} } object with lower-case keys, built
+# from a cached copy of MODELS_DEV_URL younger than MODELS_DEV_CACHE_TTL.
+# Sets MODELS_DEV_INDEX to "" when the index cannot be obtained, in which
+# case limit detection relies on the gateway fields only.
+load_models_dev_index() {
+    MODELS_DEV_INDEX=""
+
+    local cache_ok=false age=0
+    if [ -f "$MODELS_DEV_CACHE_FILE" ]; then
+        age=$(( $(date +%s) - $(stat -f %m "$MODELS_DEV_CACHE_FILE" 2>/dev/null || stat -c %Y "$MODELS_DEV_CACHE_FILE") ))
+        if [ "$age" -le "$MODELS_DEV_CACHE_TTL" ]; then
+            cache_ok=true
+        fi
+    fi
+
+    if [ "$cache_ok" = false ]; then
+        log_info "Downloading models.dev index (cached for $((MODELS_DEV_CACHE_TTL / 3600))h in $MODELS_DEV_CACHE_FILE)..."
+        local tmp="/tmp/opencode_models_dev_$$.json"
+        if ! curl -s --max-time "$MODELS_DEV_TIMEOUT" -o "$tmp" "$MODELS_DEV_URL" \
+           || ! jq -e 'type == "object"' "$tmp" >/dev/null 2>&1; then
+            rm -f "$tmp"
+            log_warn "Could not fetch the models.dev index - detecting limits from the gateway fields only"
+            return 0
+        fi
+        mv -f "$tmp" "$MODELS_DEV_CACHE_FILE"
+    fi
+
+    MODELS_DEV_INDEX=$(jq -c '
+        reduce (to_entries[] | select(.value | type == "object")
+                | .key as $p
+                | (.value.models | if type == "object" then . else {} end) | to_entries[]
+                | select(.value | type == "object") | select(.value.limit.context? != null)
+                | {key: "\($p | ascii_downcase)/\(.key | ascii_downcase)",
+                   value: {context: .value.limit.context, output: .value.limit.output}}) as $e
+            ({}; .[$e.key] = $e.value)
+    ' "$MODELS_DEV_CACHE_FILE" 2>/dev/null) || MODELS_DEV_INDEX=""
+}
+
+# Detect context/output limits for a provider's final model names.
+#   entries_json: the gateway's model entries ([{id, context_length,
+#                 max_input_tokens, max_output_tokens}, ...])
+#   models:       the final newline-separated names after strip / dedup
+#   strip:        "true" when names are the ids minus their prefix
+# Prints { name: {context, output, source: {context, output}} }. A null field
+# has no detected value and keeps the existing/default limit. Each field comes
+# from the first source that has it: gateway fields, then models.dev keyed by
+# the id's prefix (MODELS_DEV_PROVIDER_MAP) and base name. When several
+# entries collapse onto one name the first one with a value wins (server order).
+detect_model_limits() {
+    local entries_json="$1"
+    local models="$2"
+    local strip="$3"
+
+    local names_json prefix_json index_json
+    names_json=$(printf '%s\n' "$models" | jq -R 'select(length > 0)' | jq -s .)
+    prefix_json=$(prefix_provider_map_json "$entries_json")
+    index_json="${MODELS_DEV_INDEX:-}"
+    [ -n "$index_json" ] || index_json="{}"
+
+    jq -cn --argjson entries "$entries_json" --argjson names "$names_json" --argjson strip "$strip" \
+          --argjson pmap "$prefix_json" --argjson index "$index_json" '
+        def base: if contains("/") then .[index("/") + 1:] else . end;
+        def name: if $strip then base else . end;
+        def gctx: [.context_length, .max_input_tokens] | map(select(type == "number")) | .[0] // null;
+        def gout: .max_output_tokens | if type == "number" then . else null end;
+        def blank: {context: null, output: null, source: {context: null, output: null}};
+        def setctx($v; $s): if .context == null and $v != null then .context = $v | .source.context = $s else . end;
+        def setout($v; $s): if .output == null and $v != null then .output = $v | .source.output = $s else . end;
+        (reduce $entries[] as $e ({};
+            ($e.id | name) as $n
+            | .[$n] = ((.[$n] // blank) | setctx($e | gctx; "gateway") | setout($e | gout; "gateway")))) as $g
+        | (reduce $entries[] as $e ($g;
+            ($e.id | name) as $n
+            | ($e.id | base | ascii_downcase) as $b
+            | (if ($e.id | contains("/")) then ($e.id | split("/")[0]) else null end) as $p
+            | (if $p == null then null
+               else $index["\($pmap[$p] // ($p | ascii_downcase))/\($b)"] end) as $md
+            | .[$n] = ((.[$n] // blank)
+                | setctx($md.context; "models.dev")
+                | setout($md.output; "models.dev")))) as $detected
+        | reduce $names[] as $n ({}; .[$n] = ($detected[$n] // blank))
+    '
+}
+
+# Compact summary of where the detected limits of a set of names come from,
+# e.g. "15 models.dev, 2 gateway, 2 default".
+limits_summary() {
+    local names="$1"
+    local limits_json="$2"
+
+    jq -rn --argjson limits "$limits_json" \
+          --argjson names "$(printf '%s\n' "$names" | jq -R 'select(length > 0)' | jq -s .)" '
+        [$names[] as $m | ($limits[$m] // {}) | (.source.context // .source.output // "default")]
+        | group_by(.) | map("\(length) \(.[0])") | join(", ")
+    '
+}
+
+# One line per EXISTING model whose limits detection would change, e.g.
+# "glm-4.5: context 262144 -> 131072 (models.dev)". Fields with no detected
+# value, or already equal to the detected one, are not listed.
+limits_change_lines() {
+    local existing_json="$1"
+    local limits_json="$2"
+
+    jq -r --argjson limits "$limits_json" '
+        to_entries[] | select(.value | type == "object") | .key as $m
+        | ($limits[$m] // {}) as $l
+        | .value.limit as $cur
+        | [ (if ($l.context != null and $l.context != ($cur.context? // null))
+             then "context \($cur.context? // "unset") -> \($l.context) (\($l.source.context))" else empty end),
+            (if ($l.output != null and $l.output != ($cur.output? // null))
+             then "output \($cur.output? // "unset") -> \($l.output) (\($l.source.output))" else empty end) ]
+        | select(length > 0) | "\($m): \(join(", "))"
+    ' <<< "$existing_json"
+}
+
+# One line per NEW model describing the limits it will be added with.
+new_limits_lines() {
+    local added="$1"
+    local limits_json="$2"
+
+    jq -rn --argjson limits "$limits_json" \
+          --argjson added "$(printf '%s\n' "$added" | jq -R 'select(length > 0)' | jq -s .)" '
+        $added[] as $m | ($limits[$m] // {}) as $l
+        | [ (if $l.context != null then "context \($l.context)" else empty end),
+            (if $l.output != null then "output \($l.output)" else empty end) ] as $f
+        | (if ($f | length) > 0
+           then "\($f | join(", ")) (\($l.source.context // $l.source.output))"
+           else "default" end) as $desc
+        | "\($m): \($desc)"
+    '
+}
+
 # Fetch models from an OpenAI-compatible API endpoint into FETCHED_MODELS.
 # On failure, sets FETCH_ERROR to a human-readable reason and returns 1.
 fetch_models_from_server() {
@@ -336,6 +556,7 @@ fetch_models_from_server() {
     local body_file="/tmp/models_fetch_$$.json"
 
     FETCHED_MODELS=""
+    FETCHED_ENTRIES="[]"
     FETCH_ERROR=""
 
     if [ -z "$api_key" ]; then
@@ -368,6 +589,9 @@ fetch_models_from_server() {
     fi
 
     FETCHED_MODELS=$(jq -r '.data[].id' "$body_file" 2>/dev/null || true)
+
+    # Per-entry limit fields for detection; "[]" disables it for this fetch.
+    FETCHED_ENTRIES=$(jq -c '[.data[]? | {id, context_length, max_input_tokens, max_output_tokens}] | map(select(.id != null))' "$body_file" 2>/dev/null) || FETCHED_ENTRIES="[]"
     rm -f "$body_file"
 }
 
@@ -392,7 +616,10 @@ get_existing_models_json() {
 # Merge the fetched model list into the provider's existing models object so
 # user customizations are preserved:
 #   - models still present on the server keep their existing entry as-is
-#   - models new to the server are added with the default model config
+#     (with refresh="true", only their limit.context / limit.output are re-synced
+#     from limits_json where a value was detected)
+#   - models new to the server are added with the default model config, with
+#     detected limits from limits_json ({ name: {context, output} }) applied
 #   - models no longer returned by the server are removed
 # When strip is "true" (default mode), a provider prefix ("prefix/Name") is
 # stripped from BOTH the fetched ids and the existing config keys, and the
@@ -403,12 +630,20 @@ merge_models_json() {
     local models="$2"
     local model_config="$3"
     local strip="$4"
+    local limits_json="${5:-}"
+    local refresh="${6:-false}"
+    [ -n "$limits_json" ] || limits_json="{}"
 
     local allowed_json
     allowed_json=$(printf '%s\n' "$models" | jq -R 'select(length > 0)' | jq -s .)
 
-    jq -c --argjson allowed "$allowed_json" --argjson default "$model_config" --argjson strip "$strip" '
+    jq -c --argjson allowed "$allowed_json" --argjson default "$model_config" --argjson strip "$strip" \
+          --argjson limits "$limits_json" --argjson refresh "$refresh" '
         def strip1: if contains("/") then .[index("/") + 1:] else . end;
+        def blank: {context: null, output: null};
+        def with_limits($l):
+            (if $l.context != null then .limit.context = $l.context else . end)
+          | (if $l.output != null then .limit.output = $l.output else . end);
         (if type == "object" then . else {} end) as $base
         | (if $strip
            then $allowed | map(strip1) | reduce .[] as $m ([]; if index($m) then . else . + [$m] end)
@@ -419,7 +654,12 @@ merge_models_json() {
            else $base
            end) as $normalized
         | ($normalized | with_entries(select(.key as $k | ($names | index($k)) != null))) as $kept
-        | reduce $names[] as $m ($kept; if has($m) then . else . + {($m): $default} end)
+        | reduce $names[] as $m ($kept;
+            if has($m) then
+                (if $refresh then .[$m] |= with_limits($limits[$m] // blank) else . end)
+            else
+                . + {($m): ($default | with_limits($limits[$m] // blank))}
+            end)
     ' <<< "$existing_json"
 }
 
@@ -460,6 +700,9 @@ if [ "$DIRECT_MODE" = true ]; then
 else
     echo "Mode: default (strip prefix, per-provider dedup)"
 fi
+if [ "$REFRESH_LIMITS" = true ]; then
+    echo "Refresh limits: ON (existing models' limits re-synced from detection)"
+fi
 if [ "$DRY_RUN" = true ]; then
     echo "Dry-run: ON (no files will be written)"
 fi
@@ -497,6 +740,12 @@ PROVIDERS=$(get_providers_from_config "$CONFIG_FILE")
 
 PROVIDER_COUNT=$(echo "$PROVIDERS" | wc -l | tr -d ' ')
 log_info "Found $PROVIDER_COUNT provider(s) in config: $(echo "$PROVIDERS" | tr '\n' ', ' | sed 's/,$//')"
+
+# Whether fetched ids are prefix-stripped (default mode) or used verbatim.
+if [ "$DIRECT_MODE" = true ]; then STRIP=false; else STRIP=true; fi
+
+# Limit detection consults the models.dev index once per run (cached).
+load_models_dev_index
 
 # Step 3: Create backup (skip in dry-run)
 if [ "$DRY_RUN" = true ]; then
@@ -541,6 +790,7 @@ while IFS= read -r provider; do
         continue
     fi
     RAW_MODELS="$FETCHED_MODELS"
+    RAW_ENTRIES="$FETCHED_ENTRIES"
 
     # Process fetched models according to the active mode.
     PROCESSED_MODELS=""
@@ -573,6 +823,14 @@ while IFS= read -r provider; do
         continue
     fi
 
+    # Detect context/output limits for every name (gateway fields, then
+    # models.dev). Applied to new models always; to existing ones only with
+    # --refresh-limits.
+    if ! LIMITS_JSON=$(detect_model_limits "$RAW_ENTRIES" "$PROCESSED_MODELS" "$STRIP"); then
+        log_warn "Limit detection failed for $provider - falling back to the default limits"
+        LIMITS_JSON="{}"
+    fi
+
     # Get existing models before update for comparison (read from original config)
     EXISTING_MODELS=$(get_existing_models "$CONFIG_FILE" "$provider")
 
@@ -586,6 +844,7 @@ while IFS= read -r provider; do
     NEW_COUNT=0
     ADDED_COUNT=0
     ADDED=""
+    ADDED_LIST=""
     REMOVED=""
 
     while IFS= read -r model; do
@@ -596,6 +855,7 @@ while IFS= read -r provider; do
             :  # Model still exists, no change
         else
             ADDED="${ADDED:+$ADDED, }$model"
+            ADDED_LIST="${ADDED_LIST:+$ADDED_LIST$'\n'}$model"
             ADDED_COUNT=$((ADDED_COUNT + 1))
         fi
         NEW_COUNT=$((NEW_COUNT + 1))
@@ -621,20 +881,36 @@ while IFS= read -r provider; do
         LOG_MSG="$LOG_MSG (- removed: $REMOVED)"
     fi
 
+    # Limit reporting: what new models get, and what --refresh-limits changes.
+    EXISTING_MODELS_JSON=$(get_existing_models_json "$CONFIG_FILE" "$provider")
+    REFRESH_LINES=$(limits_change_lines "$EXISTING_MODELS_JSON" "$LIMITS_JSON" || true)
+    REFRESH_COUNT=$(printf '%s\n' "$REFRESH_LINES" | grep -c . || true)
+    NEW_LIMIT_LINES=$(new_limits_lines "$ADDED_LIST" "$LIMITS_JSON" || true)
+    if [ "$ADDED_COUNT" -gt 0 ]; then
+        LOG_MSG="$LOG_MSG; limits: $(limits_summary "$ADDED_LIST" "$LIMITS_JSON")"
+    fi
+    if [ "$REFRESH_LIMITS" = true ] && [ "$REFRESH_COUNT" -gt 0 ]; then
+        LOG_MSG="$LOG_MSG; limits refreshed on $REFRESH_COUNT model(s)"
+    fi
+
     # Build the new models object by merging the fetched list with the existing
     # one: entries for models still on the server are preserved untouched (user
-    # customizations survive), new models get the default config, and models
+    # customizations survive; only their limits change with --refresh-limits),
+    # new models get the default config with detected limits, and models
     # deleted on the provider side are dropped.
-    EXISTING_MODELS_JSON=$(get_existing_models_json "$CONFIG_FILE" "$provider")
-    if [ "$DIRECT_MODE" = true ]; then
-        MODELS_JSON=$(merge_models_json "$EXISTING_MODELS_JSON" "$PROCESSED_MODELS" "$MODEL_CONFIG" false)
-    else
-        MODELS_JSON=$(merge_models_json "$EXISTING_MODELS_JSON" "$PROCESSED_MODELS" "$MODEL_CONFIG" true)
-    fi
+    MODELS_JSON=$(merge_models_json "$EXISTING_MODELS_JSON" "$PROCESSED_MODELS" "$MODEL_CONFIG" "$STRIP" "$LIMITS_JSON" "$REFRESH_LIMITS")
 
     # Dry-run: report only, do not touch the config.
     if [ "$DRY_RUN" = true ]; then
         log_info "[DRY-RUN] $LOG_MSG"
+        if [ "$REFRESH_LIMITS" = true ] && [ -n "$REFRESH_LINES" ]; then
+            log_info "[DRY-RUN] --refresh-limits would change:"
+            log_lines "$REFRESH_LINES" "[DRY-RUN]   "
+        fi
+        if [ -n "$NEW_LIMIT_LINES" ]; then
+            log_info "[DRY-RUN] new models would be added with:"
+            log_lines "$NEW_LIMIT_LINES" "[DRY-RUN]   "
+        fi
         continue
     fi
 
